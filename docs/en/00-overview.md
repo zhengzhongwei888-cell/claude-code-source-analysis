@@ -1,6 +1,5 @@
-# Claude Code Source Analysis -- s01-s12 Side-by-Side Reference
+# Claude Code Source Analysis -- Architecture Overview
 
-> Reference: [learn-claude-code](https://github.com/shareAI-lab/learn-claude-code) s01-s12 teaching curriculum
 > Source language: TypeScript (Bun runtime)
 
 ---
@@ -11,53 +10,38 @@
 Claude Code source structure
 =============================
 
-query.ts              ← s01/s02 core: agent loop (queryLoop)
-tools.ts              ← s02: tool dispatch map (assembleToolPool)
-Tool.ts               ← s02: Tool interface definition
+query.ts              ← core agent loop (queryLoop)
+tools.ts              ← tool dispatch map (assembleToolPool)
+Tool.ts               ← Tool interface definition
 tools/
-  BashTool/           ← s01/s02: bash tool
-  FileReadTool/       ← s02: read_file tool
-  FileWriteTool/      ← s02: write_file tool
-  FileEditTool/       ← s02: edit_file tool
-  GlobTool/           ← s02: file pattern search
-  GrepTool/           ← s02: content search
-  TodoWriteTool/      ← s03: TodoWrite tool
-  AgentTool/          ← s04: subagent spawning
-  SkillTool/          ← s05: on-demand skill loading
-  SendMessageTool/    ← s09/s10: team messaging
-  EnterWorktreeTool/  ← s12: worktree isolation
-  ExitWorktreeTool/   ← s12: worktree exit
+  BashTool/           ← bash execution tool
+  FileReadTool/       ← read_file tool
+  FileWriteTool/      ← write_file tool
+  FileEditTool/       ← edit_file tool
+  GlobTool/           ← file pattern search
+  GrepTool/           ← content search
+  TodoWriteTool/      ← TodoWrite tool
+  AgentTool/          ← subagent spawning
+  SkillTool/          ← on-demand skill loading
+  SendMessageTool/    ← team messaging
+  EnterWorktreeTool/  ← worktree isolation
+  ExitWorktreeTool/   ← worktree exit
 services/
-  compact/            ← s06: context compaction
+  compact/            ← context compaction
 tasks/
-  LocalShellTask/     ← s08: background tasks
-  LocalAgentTask/     ← s08/s09: background agent tasks
-  InProcessTeammateTask/ ← s09/s11: team members
+  LocalShellTask/     ← background tasks
+  LocalAgentTask/     ← background agent tasks
+  InProcessTeammateTask/ ← team members
 utils/
-  teammateMailbox.ts  ← s09/s10: JSONL mailbox protocol
-  worktree.ts         ← s12: worktree management
-coordinator/          ← s09/s10/s11: team coordination
+  teammateMailbox.ts  ← JSONL mailbox protocol
+  worktree.ts         ← worktree management
+coordinator/          ← team coordination
 ```
 
 ---
 
-## s01 -- Agent Loop (query.ts)
+## Agent Loop (query.ts)
 
-**Motto**: *"One loop & Bash is all you need"*
-
-### Teaching version (Python)
-```python
-def agent_loop(messages):
-    while True:
-        response = client.messages.create(...)
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            return
-        results = [execute(tool) for tool in response.content if tool.type == "tool_use"]
-        messages.append({"role": "user", "content": results})
-```
-
-### Production version (query.ts)
 Core function: `queryLoop()` starting at line 241
 
 ```typescript
@@ -65,7 +49,7 @@ Core function: `queryLoop()` starting at line 241
 async function* queryLoop(params, consumedCommandUuids) {
   let state: State = { messages, toolUseContext, ... }
 
-  while (true) {  // ← identical to the teaching version
+  while (true) {
     yield { type: 'stream_request_start' }
     // ... API call (streaming) ...
 
@@ -77,35 +61,24 @@ async function* queryLoop(params, consumedCommandUuids) {
 }
 ```
 
-**Key differences (production vs teaching)**:
+**Loop control mechanisms**:
 
-| Feature | Teaching | Production |
-|---------|---------|------------|
-| Response | Synchronous return | `async function*` streaming generator |
-| State | Simple messages list | `State` object with multiple tracking fields |
-| Loop control | `stop_reason != "tool_use"` | Same + `maxTurns` + token budget |
-| Error handling | None | `max_output_tokens` recovery loop |
-| Context compaction | None | `autoCompact` triggered automatically |
+| Condition | Description |
+|-----------|-------------|
+| `stop_reason !== 'tool_use'` | Model stops requesting tool calls — normal exit |
+| `maxTurns` limit | Prevents runaway loops |
+| Token budget exhaustion | Tracked via `budgetTracker` |
+| `max_output_tokens` recovery | Recovery loop with bounded retry count |
+| `autoCompact` | Context compaction triggered automatically when approaching window limit |
 
 **Key files**: `query.ts:241` (`queryLoop`), `query.ts:219` (`query` entry point)
 
 ---
 
-## s02 -- Tool Use (tools.ts + Tool.ts)
+## Tool Dispatch (tools.ts + Tool.ts)
 
-**Motto**: *"Adding a tool means adding one handler"*
+### Tool interface (Tool.ts)
 
-### Teaching version dispatch map
-```python
-TOOL_HANDLERS = {
-    "bash":       lambda **kw: run_bash(kw["command"]),
-    "read_file":  lambda **kw: run_read(kw["path"]),
-    "write_file": lambda **kw: run_write(kw["path"], kw["content"]),
-    "edit_file":  lambda **kw: run_edit(...),
-}
-```
-
-### Production version Tool interface (Tool.ts)
 ```typescript
 interface ToolDef<I, O> {
   name: string
@@ -117,7 +90,8 @@ interface ToolDef<I, O> {
 }
 ```
 
-### Production dispatch (tools.ts)
+### Tool pool assembly (tools.ts)
+
 ```typescript
 export function assembleToolPool(context): Tool[] {
   return [BashTool, FileReadTool, FileWriteTool, GlobTool, GrepTool, ...]
@@ -125,30 +99,26 @@ export function assembleToolPool(context): Tool[] {
 }
 ```
 
-**Key differences**:
+**Tool design properties**:
 
-| Feature | Teaching | Production |
-|---------|---------|------------|
-| Registration | `dict[name] = handler` | `class implements ToolDef` |
-| Permissions | None | `checkPermissions()` before every call |
-| Rendering | None | `renderToolUseMessage()` React component |
-| Feature flags | None | `isEnabled()` + `feature()` |
-| Tool count | 4 | 30+ |
+| Property | Implementation |
+|----------|----------------|
+| Registration | Each tool implements `ToolDef` as a class |
+| Permissions | `checkPermissions()` called before every invocation |
+| UI rendering | `renderToolUseMessage()` returns a React component |
+| Feature flags | `isEnabled()` + `feature()` at build and runtime |
+| Tool count | 30+ tools in production |
 
 **Key files**: `tools.ts`, `Tool.ts`, `tools/BashTool/BashTool.tsx`
 
 ---
 
-## s03 -- TodoWrite (tools/TodoWriteTool/)
-
-**Motto**: *"An agent without a plan drifts"*
-
-### Production version (TodoWriteTool.ts)
+## TodoWrite (tools/TodoWriteTool/)
 
 ```typescript
 async call({ todos }, context) {
   const todoKey = context.agentId ?? getSessionId()
-  // Isolation: each subagent has its own todo list!
+  // Isolation: each subagent maintains its own todo list
 
   const allDone = todos.every(_ => _.status === 'completed')
   const newTodos = allDone ? [] : todos
@@ -160,25 +130,21 @@ async call({ todos }, context) {
 }
 ```
 
-**Production-only mechanisms**:
-1. **Verification nudge**: If 3+ tasks complete with no verification step, auto-prompt to spawn a verification agent
-2. **agentId isolation**: Each subagent has its own todo list
+**Design mechanisms**:
+1. **Verification nudge**: If 3+ tasks complete with no verification step, auto-prompts to spawn a verification agent
+2. **agentId isolation**: Each subagent has its own independent todo list keyed by `agentId`
 3. **TodoV2**: Newer `TaskCreate/TaskUpdate` tools controlled by `isTodoV2Enabled()`
 
 **Key files**: `tools/TodoWriteTool/TodoWriteTool.ts`
 
 ---
 
-## s04 -- Subagents (tools/AgentTool/)
-
-**Motto**: *"Break big tasks down; each subtask gets a clean context"*
-
-### Production version (AgentTool.tsx + runAgent.ts)
+## Subagents (tools/AgentTool/)
 
 ```typescript
 // runAgent.ts (simplified)
 export async function* runAgent(params) {
-  const messages: Message[] = []  // fresh messages[] — identical to teaching version!
+  const messages: Message[] = []  // fresh message list — no parent history inherited
   const subagentContext = createSubagentContext(params)
   yield* query({ messages, systemPrompt, toolUseContext: subagentContext })
 }
@@ -191,8 +157,8 @@ export async function* runAgent(params) {
   prompt: string,
   subagent_type?: string,        // general-purpose, Plan, Explore...
   model?: 'sonnet'|'opus'|'haiku',
-  run_in_background?: boolean,   // ← s08 background tasks
-  isolation?: 'worktree',        // ← s12 worktree isolation
+  run_in_background?: boolean,   // background task execution
+  isolation?: 'worktree',        // worktree isolation
 }
 ```
 
@@ -200,13 +166,9 @@ export async function* runAgent(params) {
 
 ---
 
-## s05 -- Skill Loading (tools/SkillTool/)
+## Skill Loading (tools/SkillTool/)
 
-**Motto**: *"Load knowledge when you need it, not upfront"*
-
-### Production version (SkillTool.ts)
-
-Skills run as subagents in production:
+Skills execute as subagents — the skill file's content becomes the subagent's system prompt:
 
 ```typescript
 async call({ skill, args }, context) {
@@ -237,11 +199,7 @@ allowed-tools: Bash, Read
 
 ---
 
-## s06 -- Context Compact (services/compact/)
-
-**Motto**: *"Context will fill up; you need a way to make room"*
-
-### Production compact architecture
+## Context Compaction (services/compact/)
 
 ```
 services/compact/
@@ -265,38 +223,33 @@ export function getEffectiveContextWindowSize(model: string): number {
 ```typescript
 export async function compactConversation(messages, params) {
   const analysis = analyzeContext(messages)
-  // forked agent generates summary (doesn't pollute main conversation!)
+  // forked agent generates summary without polluting the main conversation
   const summary = await runForkedAgent({ prompt: COMPACT_PROMPT, messages })
   const boundary = createCompactBoundaryMessage(summary)
   return buildPostCompactMessages(boundary, recentMessages)
 }
 ```
 
-**Key differences**:
+**Compaction types**:
 
-| Feature | Teaching | Production |
-|---------|---------|------------|
-| Trigger | Manual | Automatic (token threshold) |
-| Summary generation | Same agent | `runForkedAgent()` (isolated) |
-| Boundary marker | None | `SystemCompactBoundaryMessage` |
-| Compact types | 3 manual layers | autoCompact + reactiveCompact + microCompact |
+| Type | Trigger |
+|------|---------|
+| `autoCompact` | Automatic token threshold detection |
+| `reactiveCompact` | `prompt_too_long` API error response |
+| `microCompact` | Tool output size reduction only |
 
 **Key files**: `services/compact/autoCompact.ts`, `services/compact/compact.ts`
 
 ---
 
-## s07 -- Task System (tasks/ + utils/task/)
+## Task System (tasks/ + utils/task/)
 
-**Motto**: *"Break big goals into small tasks, order them, persist to disk"*
+Two parallel task systems operate concurrently:
 
-### Production task architecture
+**System 1: TodoWrite/TaskCreate (agent planning tasks)**
+- `AppState.todos` — agent tracks its own work steps in reactive state
 
-Two parallel task systems:
-
-**System 1: TodoWrite/TaskCreate (agent internal tasks)**
-- `AppState.todos` — agent tracks its own work steps
-
-**System 2: Task framework (runtime tasks)**
+**System 2: Task framework (runtime execution tasks)**
 ```typescript
 interface Task {
   name: string
@@ -315,11 +268,7 @@ interface Task {
 
 ---
 
-## s08 -- Background Tasks (tasks/LocalShellTask/)
-
-**Motto**: *"Run slow operations in the background; the agent keeps thinking"*
-
-### Production LocalShellTask
+## Background Tasks (tasks/LocalShellTask/)
 
 ```typescript
 export function createLocalShellTask(command, description, agentId) {
@@ -343,7 +292,7 @@ export function createLocalShellTask(command, description, agentId) {
 }
 ```
 
-**Production-only mechanisms**:
+**Key mechanisms**:
 1. **Stall Watchdog**: Detects if a command is waiting for interactive input
 2. **Disk output**: Background command output written to `~/.claude/tasks/{taskId}/output`
 3. **XML notifications**: `<task_notification>` tags injected into the main conversation
@@ -352,11 +301,7 @@ export function createLocalShellTask(command, description, agentId) {
 
 ---
 
-## s09 -- Agent Teams (utils/teammateMailbox.ts)
-
-**Motto**: *"When the task is too big for one, delegate to teammates"*
-
-### Production (teammateMailbox.ts)
+## Agent Teams (utils/teammateMailbox.ts)
 
 ```typescript
 // Mailbox path: ~/.claude/teams/{team_name}/inboxes/{agent_name}.json
@@ -365,7 +310,7 @@ export type TeammateMessage = {
   text: string
   timestamp: string
   read: boolean
-  color?: string    // sender color (UI differentiation)
+  color?: string    // sender color for UI differentiation
   summary?: string  // 5-10 word preview
 }
 
@@ -386,11 +331,7 @@ export async function writeToMailbox(to, message, teamName) {
 
 ---
 
-## s10 -- Team Protocols (SendMessageTool)
-
-**Motto**: *"Teammates need shared communication rules"*
-
-### Production StructuredMessage
+## Team Protocols (SendMessageTool)
 
 ```typescript
 const StructuredMessage = z.discriminatedUnion('type', [
@@ -420,14 +361,10 @@ Teammate (plan mode)          Lead
 
 ---
 
-## s11 -- Autonomous Agents (InProcessTeammateTask)
-
-**Motto**: *"Teammates scan the board and claim tasks themselves"*
-
-### Production InProcessTeammateTask
+## In-Process Teammates (InProcessTeammateTask)
 
 ```typescript
-// In-process teammate — isolated via AsyncLocalStorage, no new process needed
+// Isolated via AsyncLocalStorage — no new process required
 export const InProcessTeammateTask: Task = {
   name: 'InProcessTeammateTask',
   type: 'in_process_teammate',
@@ -441,21 +378,17 @@ type InProcessTeammateTaskState = TaskStateBase & {
 }
 ```
 
-**Autonomous claiming mechanism**:
-1. Teammate has `TaskList + TaskGet + TaskUpdate` tools
+**Autonomous task claiming**:
+1. Teammate is provisioned with `TaskList + TaskGet + TaskUpdate` tools
 2. When idle, proactively calls `TaskList` to check for pending tasks
 3. Calls `TaskUpdate(status: "in_progress")` to claim a task
-4. After completion, `TaskUpdate(status: "completed")`, back to step 2
+4. After completion, calls `TaskUpdate(status: "completed")` and returns to step 2
 
 **Key files**: `tasks/InProcessTeammateTask/InProcessTeammateTask.tsx`, `utils/swarm/`
 
 ---
 
-## s12 -- Worktree Isolation (utils/worktree.ts)
-
-**Motto**: *"Each works in its own directory, no interference"*
-
-### Production (utils/worktree.ts)
+## Worktree Isolation (utils/worktree.ts)
 
 ```typescript
 export async function createAgentWorktree(slug: string) {
@@ -480,31 +413,29 @@ export async function removeAgentWorktree(path, branch) {
 }
 ```
 
-**Key differences**:
+**Safety and isolation properties**:
 
-| Feature | Teaching | Production |
-|---------|---------|------------|
-| Auto cleanup | Manual | Auto-delete when no changes |
-| Path safety | None | `validateWorktreeSlug()` prevents path traversal |
-| Settings inheritance | None | Copies parent `.claude/settings.json` |
+| Property | Implementation |
+|----------|----------------|
+| Auto cleanup | Worktree and branch deleted automatically when no changes exist |
+| Path safety | `validateWorktreeSlug()` prevents directory traversal attacks |
+| Settings inheritance | Parent `.claude/settings.json` is copied into the new worktree |
 
 **Key files**: `utils/worktree.ts`, `tools/EnterWorktreeTool/`, `tools/AgentTool/AgentTool.tsx`
 
 ---
 
-## Summary: Teaching → Production Evolution
+## Architectural Summary
 
-| Dimension | Teaching | Production |
-|-----------|---------|------------|
-| Language | Python | TypeScript (Bun) |
-| Response | Synchronous | Streaming `AsyncGenerator` |
-| State | Local variables | `AppState` global reactive store |
-| Tool interface | `dict[name] = fn` | `class implements ToolDef` |
-| Permissions | Simple blocklist | `checkPermissions()` + rule engine |
-| UI | Terminal print | React + Ink components |
-| Error recovery | None | `max_output_tokens` recovery loop |
-| Observability | print | Analytics events + performance tracing |
+| Dimension | Design choice |
+|-----------|---------------|
+| Language | TypeScript (Bun runtime) |
+| Response model | Streaming `AsyncGenerator` |
+| State | `AppState` global reactive store |
+| Tool interface | `class implements ToolDef` |
+| Permissions | `checkPermissions()` + rule engine |
+| UI | React + Ink terminal components |
+| Error recovery | `max_output_tokens` recovery loop |
+| Observability | Analytics events + performance tracing |
 
-**Core insight**: The loop itself (`while true + stop_reason`) is identical in teaching and production versions.
-All production complexity lives in the **harness layer** — tools, permissions, compaction, team coordination, worktree isolation.
-This is exactly learn-claude-code's central thesis: **the model is the agent, the code is the harness.**
+**Core architectural insight**: The agent loop itself (`while(true)` + `stop_reason` check) is a thin core. All production capability lives in the surrounding harness — tools, permissions, compaction, team coordination, worktree isolation. The model reasons; the harness acts.

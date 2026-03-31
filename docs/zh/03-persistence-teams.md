@@ -1,45 +1,20 @@
-# s07-s12: 持久化、后台任务、团队协作、Worktree 隔离 -- 源码深度拆解
-
-`s01-s06 > [ s07 > s08 > s09 > s10 > s11 > s12 ]`
+# 持久化、后台任务、团队协作、Worktree 隔离：源码深度拆解
 
 > 对应 Claude Code 源码:
-> - s07: `Task.ts`, `tasks/`, `utils/task/`
-> - s08: `tasks/LocalShellTask/`, `tasks/LocalAgentTask/`
-> - s09: `utils/teammateMailbox.ts`, `tools/SendMessageTool/`
-> - s10: `tools/SendMessageTool/SendMessageTool.ts`, `coordinator/`
-> - s11: `tasks/InProcessTeammateTask/`, `utils/swarm/`
-> - s12: `utils/worktree.ts`, `tools/EnterWorktreeTool/`
+> - `Task.ts`, `tasks/`, `utils/task/`
+> - `tasks/LocalShellTask/`, `tasks/LocalAgentTask/`
+> - `utils/teammateMailbox.ts`, `tools/SendMessageTool/`
+> - `tools/SendMessageTool/SendMessageTool.ts`, `coordinator/`
+> - `tasks/InProcessTeammateTask/`, `utils/swarm/`
+> - `utils/worktree.ts`, `tools/EnterWorktreeTool/`
 
 ---
 
-## s07: Task System -- 文件持久化任务图
-
-**核心洞见**: *"大目标要拆成小任务, 排好序, 记在磁盘上"*
-
-### 教学版
-
-```python
-@dataclass
-class Task:
-    id: str
-    subject: str
-    status: str  # pending | in_progress | completed
-    blocked_by: list[str]
-
-class TaskManager:
-    def __init__(self, path="tasks.json"):
-        self.path = path
-        self.tasks = self.load()
-
-    def create(self, subject, blocked_by=None): ...
-    def update(self, id, status): ...
-    def list(self): ...
-    # 每次操作后写入 tasks.json
-```
+## 任务系统 -- 两套并行框架
 
 ### 生产版任务架构
 
-生产版有两套并行的任务系统:
+Claude Code 有两套并行的任务系统，职责不同:
 
 **系统 1: TodoWrite/TaskCreate (agent 内部任务)**
 ```typescript
@@ -69,9 +44,6 @@ type TaskStateBase = {
 ### 依赖图 (TaskCreate/TaskUpdate)
 
 ```typescript
-// 对应教学版 blocked_by 字段
-// tools/TaskCreateTool/ 和 tools/TaskUpdateTool/
-
 // 创建时指定依赖:
 TaskCreate({ subject: "Run tests", blockedBy: ["task-1", "task-2"] })
 
@@ -82,35 +54,11 @@ TaskCreate({ subject: "Run tests", blockedBy: ["task-1", "task-2"] })
 
 ---
 
-## s08: Background Tasks -- 后台任务
+## 后台任务 (LocalShellTask)
 
-**核心洞见**: *"慢操作丢后台, agent 继续想下一步"*
+### 进程管理与通知机制
 
-### 教学版
-
-```python
-import threading
-from queue import Queue
-
-notification_queue = Queue()
-
-def run_background(command, task_id):
-    def worker():
-        result = subprocess.run(command)
-        notification_queue.put(f"Task {task_id}: {result.returncode}")
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    return task_id
-
-# 在 agent_loop 中注入通知:
-def check_notifications(messages):
-    while not notification_queue.empty():
-        notif = notification_queue.get()
-        messages.append({"role": "user", "content": notif})
-```
-
-### 生产版 LocalShellTask
+后台任务将命令输出写入磁盘，完成后通过 XML 通知注入主对话:
 
 ```typescript
 // LocalShellTask.tsx (简化)
@@ -145,7 +93,7 @@ export function createLocalShellTask(command, description, agentId) {
 }
 ```
 
-### Stall Watchdog -- 生产版独有
+### Stall Watchdog -- 交互式输入检测
 
 ```typescript
 // LocalShellTask.tsx:32
@@ -186,36 +134,21 @@ function startStallWatchdog(taskId, description) {
 </task_notification>
 ```
 
+**核心文件**: `tasks/LocalShellTask/LocalShellTask.tsx`, `utils/messageQueueManager.ts`
+
 ---
 
-## s09: Agent Teams -- 团队协作
+## Agent 团队 -- 邮箱协议
 
-**核心洞见**: *"任务太大一个人干不完, 要能分给队友"*
+### teammateMailbox.ts 实现
 
-### 教学版邮箱协议
-
-```python
-# 邮箱文件: ~/.claude/teams/{team}/inboxes/{agent}.jsonl
-# 每条消息是一行 JSON
-
-def write_to_mailbox(to, message, team):
-    path = inbox_path(to, team)
-    with open(path, 'a') as f:
-        f.write(json.dumps({"from": self_name, "text": message}) + '\n')
-
-def read_mailbox(team):
-    path = inbox_path(self_name, team)
-    messages = [json.loads(line) for line in open(path)]
-    return [m for m in messages if not m['read']]
-```
-
-### 生产版 teammateMailbox.ts
+团队成员之间通过基于文件系统的邮箱通信，使用文件锁防止并发写入冲突:
 
 ```typescript
 // utils/teammateMailbox.ts
 
 // 邮箱路径: ~/.claude/teams/{team}/inboxes/{agent}.json
-// 注意: 生产版用 .json (数组), 教学版用 .jsonl (行)
+// 使用 .json (数组格式)
 
 export type TeammateMessage = {
   from: string
@@ -244,7 +177,7 @@ export async function writeToMailbox(to, message, teamName) {
 }
 ```
 
-### SendMessageTool -- 发送消息的工具
+### SendMessageTool -- 消息发送工具
 
 ```typescript
 // tools/SendMessageTool/SendMessageTool.ts
@@ -254,29 +187,21 @@ export async function writeToMailbox(to, message, teamName) {
 // - 广播: "*"
 // - 主 session: "lead"
 
-// 发送方式:
+// 发送方式 (三种):
 // 1. 写入邮箱文件 (文件系统)
 // 2. 注入到 InProcessTeammate 的 pendingUserMessages (内存)
 // 3. 通过 ReplBridge 发送给远程 peer (网络)
 ```
 
+**核心文件**: `utils/teammateMailbox.ts`, `tools/SendMessageTool/SendMessageTool.ts`
+
 ---
 
-## s10: Team Protocols -- 统一沟通规矩
+## 团队通信协议
 
-**核心洞见**: *"队友之间要有统一的沟通规矩"*
+### StructuredMessage 类型系统
 
-### 教学版 FSM
-
-```python
-# 所有协商都用同一个 request-response 模式
-class Message:
-    type: str  # shutdown_request | shutdown_response | plan_approval_request | ...
-    request_id: str
-    payload: dict
-```
-
-### 生产版 StructuredMessage
+团队成员之间的消息使用 Zod discriminated union 定义，确保类型安全:
 
 ```typescript
 // SendMessageTool.ts:46
@@ -340,38 +265,18 @@ Teammate (plan mode)          Lead
  | (teammate 开始执行计划)        |
 ```
 
+**核心文件**: `tools/SendMessageTool/SendMessageTool.ts`, `coordinator/coordinatorMode.ts`
+
 ---
 
-## s11: Autonomous Agents -- 自治 Agent
+## 同进程自治 Agent
 
-**核心洞见**: *"队友自己看看板, 有活就认领"*
+### InProcessTeammateTask 实现
 
-### 教学版空闲循环
-
-```python
-def teammate_main_loop(agent):
-    while True:
-        # 检查邮箱
-        messages = read_mailbox()
-        if messages:
-            for msg in messages:
-                handle_message(msg)
-        else:
-            # 检查任务看板
-            task = claim_available_task()
-            if task:
-                execute_task(task)
-            else:
-                # 真正空闲: 等待
-                time.sleep(IDLE_INTERVAL)
-```
-
-### 生产版 InProcessTeammateTask
+`InProcessTeammateTask` 使用 `AsyncLocalStorage` 实现进程内隔离，无需启动新进程:
 
 ```typescript
 // InProcessTeammateTask.tsx
-// 同进程队友 -- 用 AsyncLocalStorage 隔离 (不需要新进程!)
-
 export const InProcessTeammateTask: Task = {
   name: 'InProcessTeammateTask',
   type: 'in_process_teammate',
@@ -407,7 +312,7 @@ export function injectUserMessageToTeammate(taskId, message, setAppState) {
 }
 ```
 
-### 自治认领 -- utils/swarm/
+### 自治任务认领 (utils/swarm/)
 
 ```typescript
 // utils/swarm/ 目录包含:
@@ -423,27 +328,13 @@ export function injectUserMessageToTeammate(taskId, message, setAppState) {
 // 5. 回到步骤 2
 ```
 
+**核心文件**: `tasks/InProcessTeammateTask/InProcessTeammateTask.tsx`, `utils/swarm/`
+
 ---
 
-## s12: Worktree Isolation -- 目录隔离
+## Worktree 隔离
 
-**核心洞见**: *"各干各的目录, 互不干扰"*
-
-### 教学版
-
-```python
-def create_worktree(task_id):
-    branch = f"agent-{task_id}"
-    path = f".claude/worktrees/{task_id}"
-    subprocess.run(["git", "worktree", "add", path, "-b", branch])
-    return {"path": path, "branch": branch}
-
-def cleanup_worktree(path, branch):
-    subprocess.run(["git", "worktree", "remove", path])
-    subprocess.run(["git", "branch", "-d", branch])
-```
-
-### 生产版 worktree.ts
+### 创建与清理
 
 ```typescript
 // utils/worktree.ts
@@ -522,32 +413,31 @@ if (input.isolation === 'worktree') {
 // - EnterWorktreeTool: 用户手动控制, 会话级别的隔离
 ```
 
+**核心文件**: `utils/worktree.ts`, `tools/EnterWorktreeTool/`, `tools/AgentTool/AgentTool.tsx`
+
 ---
 
-## 阶段总结: 持久化与团队层
+## 这一层的整体设计逻辑
 
 ```
-s07 Task System     → agent 记住目标 (跨对话持久化)
-s08 Background      → agent 能并发执行 (不阻塞主循环)
-s09 Agent Teams     → agent 能委托给队友 (水平扩展)
-s10 Team Protocols  → 队友间有规范通信 (协调机制)
-s11 Autonomous      → 队友自主认领任务 (去中心化)
-s12 Worktree        → 队友互不干扰 (隔离执行)
+Task System     → 记住目标，追踪执行状态
+Background      → 不阻塞主循环，并发执行耗时操作
+Agent Teams     → 水平扩展，委托给多个并行 agent
+Team Protocols  → 规范 agent 间协调行为
+Autonomous      → 去中心化自主认领，无需手动分配任务
+Worktree        → 隔离执行，避免多 agent 文件冲突
 ```
 
-**核心演进**:
+**架构演进路径**:
 ```
-s01 单个 agent, 单个对话
-  ↓ s07 持久化目标
-  ↓ s08 并发执行
-  ↓ s09 多个 agent
-  ↓ s10 协调协议
-  ↓ s11 自治组织
-  ↓ s12 隔离执行
+单个 agent, 单个对话
+  ↓ 持久化目标
+  ↓ 并发执行
+  ↓ 多个 agent
+  ↓ 协调协议
+  ↓ 自治组织
+  ↓ 隔离执行
 最终: 自治的多 agent 团队, 并行处理复杂任务
 ```
 
-**生产版 vs 教学版的本质差异**:
-- 教学版: 展示 **机制的本质** (最小实现)
-- 生产版: 在本质之上叠加 **工程健壮性** (锁、验证、UI、错误恢复)
-- 核心模式 100% 一致, 这就是 learn-claude-code 的核心论点
+生产版相对于最小实现的核心额外工程: 文件锁（防并发冲突）、路径验证（防安全漏洞）、Stall Watchdog（防交互式阻塞）、Verification Nudge（防遗漏验证）。这些都是 harness 健壮性的体现，不改变 agent 循环本身的逻辑。

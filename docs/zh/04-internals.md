@@ -54,7 +54,7 @@ type AppState = DeepImmutable<{
     resources: Record<string, ServerResource[]>
   }
 
-  // Todos (s03/s07)
+  // Todos
   todos: { [agentId: string]: TodoList }
 
   // Bridge (远程连接)
@@ -113,21 +113,13 @@ updateTaskState<LocalShellTaskState>(taskId, setAppState, task => ({
 }))
 ```
 
-### 与教学版的对应
+### 为什么用全局单一状态
 
-```
-教学版 TodoManager.items (内存)
-  ↓ 对应
-生产版 AppState.todos[agentId] (React 响应式状态)
-
-教学版 TaskManager.tasks (文件)
-  ↓ 对应
-生产版 AppState.tasks[taskId] (内存 + 可选持久化)
-```
+Claude Code 将 agent 逻辑（`query.ts`）和 UI 状态（`AppState`）分开管理。工具通过 `context.setAppState()` 更新状态，React 响应式地重渲染 UI，两者之间没有直接耦合。这使得 agent 逻辑可以独立测试，而 UI 始终反映最新状态。
 
 ---
 
-## 2. 工具钩子 (Tool Permission Hooks)
+## 2. 工具权限钩子 (Tool Permission Hooks)
 
 ### 架构概览
 
@@ -225,7 +217,7 @@ for (const toolCall of toolCalls) {
 ### 架构概览
 
 ```
-query.ts                  ← 主查询循环 (s01 的生产版)
+query.ts                  ← 主查询循环
 query/
 ├── config.ts             ← 查询配置 (QueryConfig)
 ├── deps.ts               ← 依赖注入 (QueryDeps)
@@ -268,7 +260,7 @@ export function productionDeps(): QueryDeps {
 }
 ```
 
-### Token Budget -- Token 预算
+### Token Budget -- Token 预算追踪
 
 ```typescript
 // query/tokenBudget.ts
@@ -358,7 +350,7 @@ ink/
 
 ### 工具 UI 渲染
 
-每个工具实现 `renderToolUseMessage()` 方法:
+每个工具实现 `renderToolUseMessage()` 方法，返回 React 组件:
 
 ```typescript
 // tools/BashTool/UI.tsx (示例)
@@ -494,7 +486,7 @@ getFeatureValue_CACHED_MAY_BE_STALE('tengu_auto_background_agents', false)
 
 ---
 
-## 7. 架构总结: 为什么这样设计
+## 7. 整体架构总结
 
 ### 单向数据流
 
@@ -520,11 +512,11 @@ Task 系统      ← 运行时任务 (生命周期管理)
 命令           ← 用户交互 (/slash 命令)
 ```
 
-### 为什么用 async generator?
+### 为什么用 async generator
 
 ```typescript
 // query.ts 返回 AsyncGenerator 而不是 Promise
-// 原因: 支持流式渲染
+// 目的: 支持流式渲染
 
 // 如果用 Promise:
 const result = await query(params)  // 等待全部完成才渲染
@@ -537,4 +529,4 @@ for await (const event of query(params)) {
 // 用户看到: 实时流式输出
 ```
 
-这就是 harness 工程的核心: **agent 逻辑不变, harness 决定用户体验。**
+这一设计贯穿整个 Claude Code: agent 逻辑保持最简，harness 层负责用户体验——流式渲染、权限管理、状态同步、UI 更新——全部在循环之外解决，不影响 agent 本身的推理行为。

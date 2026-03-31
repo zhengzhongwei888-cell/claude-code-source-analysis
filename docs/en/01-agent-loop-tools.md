@@ -1,31 +1,12 @@
-# s01 + s02: Agent Loop & Tool Use -- Production Deep Dive
+# Agent Loop & Tool Dispatch -- Production Deep Dive
 
-`[ s01 + s02 ]` → s03 > s04 > ... > s12
-
-> Corresponding source: `query.ts`, `tools.ts`, `Tool.ts`, `tools/BashTool/`
+> Source files: `query.ts`, `tools.ts`, `Tool.ts`, `tools/BashTool/`
 
 ---
 
-## s01: What the Agent Loop Looks Like in Production
+## The Agent Loop (query.ts)
 
-### Teaching version (30 lines)
-
-```python
-def agent_loop(messages):
-    while True:
-        response = client.messages.create(model, system, messages, tools)
-        messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
-            return
-        results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                output = TOOL_HANDLERS[block.name](**block.input)
-                results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
-        messages.append({"role": "user", "content": results})
-```
-
-### Production: `queryLoop` in `query.ts`
+### Structure of queryLoop
 
 ```
 query.ts
@@ -62,32 +43,32 @@ async function* queryLoop(params, consumedCommandUuids) {
     // ... other tracking fields
   }
 
-  while (true) {  // ← identical to teaching version
+  while (true) {
     const { messages, toolUseContext, ... } = state
 
     // 1. Make LLM request (streaming)
     yield { type: 'stream_request_start' }
 
-    // 2. Check stop condition (identical to teaching version)
+    // 2. Check stop condition
     if (response.stop_reason !== 'tool_use') {
       return { type: 'stop', reason: response.stop_reason }
     }
 
-    // 3. Execute tools (identical to teaching, but concurrent)
+    // 3. Execute tools (concurrent when multiple tool calls arrive)
     const toolResults = await runTools(toolCalls, toolUseContext)
 
-    // 4. Update messages (identical to teaching version)
+    // 4. Update messages
     state = { ...state, messages: [...messages, assistantMsg, ...toolResults] }
   }
 }
 ```
 
-### Production's additional loop controls
+### Loop exit conditions
 
-Teaching has one exit condition: `stop_reason != "tool_use"`. Production has several:
+The loop has multiple exit paths beyond the basic `stop_reason` check:
 
 ```typescript
-// 1. Model stops calling tools (same as teaching)
+// 1. Model stops calling tools
 response.stop_reason !== 'tool_use'
 
 // 2. Max turns reached
@@ -96,22 +77,22 @@ state.turnCount >= maxTurns
 // 3. Token budget exhausted
 budgetTracker.isExhausted()
 
-// 4. max_output_tokens recovery failed
+// 4. max_output_tokens recovery exceeded
 state.maxOutputTokensRecoveryCount >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
 ```
 
-### State object -- cross-iteration state
+### State object -- cross-iteration tracking
 
-Teaching uses local variables; production uses a `State` object:
+The loop carries a `State` object across iterations rather than relying on mutable local variables:
 
 ```typescript
 // query.ts:204
 type State = {
   messages: Message[]
   toolUseContext: ToolUseContext
-  autoCompactTracking: AutoCompactTrackingState | undefined  // s06
+  autoCompactTracking: AutoCompactTrackingState | undefined  // context compaction
   maxOutputTokensRecoveryCount: number                       // error recovery
-  hasAttemptedReactiveCompact: boolean                       // s06
+  hasAttemptedReactiveCompact: boolean                       // reactive compaction
   maxOutputTokensOverride: number | undefined
   pendingToolUseSummary: Promise<...> | undefined
   stopHookActive: boolean | undefined
@@ -120,22 +101,13 @@ type State = {
 }
 ```
 
+This design makes the loop's behavior fully reconstructible from the `State` snapshot at any point — important for debugging, testing, and enabling context compaction mid-loop without losing turn tracking.
+
 ---
 
-## s02: What Tool Dispatch Looks Like in Production
+## Tool Dispatch (tools.ts + Tool.ts)
 
-### Teaching version dispatch map
-
-```python
-TOOL_HANDLERS = {
-    "bash":       lambda **kw: run_bash(kw["command"]),
-    "read_file":  lambda **kw: run_read(kw["path"], kw.get("limit")),
-    "write_file": lambda **kw: run_write(kw["path"], kw["content"]),
-    "edit_file":  lambda **kw: run_edit(kw["path"], kw["old_text"], kw["new_text"]),
-}
-```
-
-### Production: `ToolDef` interface
+### The ToolDef interface
 
 Each tool is an object implementing the `ToolDef` interface:
 
@@ -147,20 +119,17 @@ interface ToolDef<InputSchema, Output> {
   inputSchema: ZodSchema                          // input validation
   isEnabled(): boolean                            // feature flag
   checkPermissions(input): Promise<PermissionResult>  // permission check
-  call(input, context): Promise<ToolResult<Output>>   // actual execution ← handler
+  call(input, context): Promise<ToolResult<Output>>   // actual execution
   renderToolUseMessage(): ReactNode               // UI rendering
 }
 ```
 
-### BashTool vs teaching version run_bash
+The `name` field acts as the dispatch key: when the LLM emits a `tool_use` block, the runtime finds the matching tool by name and calls it. This is functionally equivalent to a name-keyed handler map, but with structured per-tool permission logic, schema validation, and UI rendering attached.
+
+### BashTool execution path
 
 ```
-Teaching run_bash:
-  1. Check dangerous command blocklist
-  2. subprocess.run(command, timeout=120)
-  3. Return stdout + stderr
-
-Production BashTool:
+BashTool.call():
   1. checkPermissions() -- rule engine (allowlist/denylist/ask)
   2. Execute command (ShellCommand, streaming output support)
   3. Background execution support (run_in_background)
@@ -169,7 +138,7 @@ Production BashTool:
   6. React UI rendering (progress bar, output preview)
 ```
 
-### assembleToolPool -- production dispatch map
+### assembleToolPool -- runtime dispatch table
 
 ```typescript
 // tools.ts (simplified)
@@ -181,42 +150,42 @@ export function assembleToolPool(context: ToolUseContext): Tool[] {
     FileEditTool,       // edit_file (exact text replacement)
     GlobTool,           // file pattern matching
     GrepTool,           // content search
-    TodoWriteTool,      // s03: task list
-    AgentTool,          // s04: subagent
-    SkillTool,          // s05: skill loading
-    SendMessageTool,    // s09: team messaging
-    EnterWorktreeTool,  // s12: worktree
+    TodoWriteTool,      // task list
+    AgentTool,          // subagent spawning
+    SkillTool,          // skill loading
+    SendMessageTool,    // team messaging
+    EnterWorktreeTool,  // worktree isolation
     // ... 20+ more tools
   ]
   return allTools.filter(tool => tool.isEnabled(context))
 }
 ```
 
-### Tool execution flow comparison
+The pool is assembled fresh for each query context. `isEnabled()` can check feature flags, permission modes, or context properties — for example, team messaging tools are only enabled when the agent is running inside a team session.
+
+### Tool execution flow
 
 ```
-Teaching:
-  handler = TOOL_HANDLERS[block.name]
-  output = handler(**block.input)
-
 Production (services/tools/toolOrchestration.ts):
   1. findToolByName(block.name, availableTools)
-  2. tool.checkPermissions(block.input)     ← not in teaching version
-     - allow: proceed
-     - ask: pause, wait for user approval
-     - deny: return error
+  2. tool.checkPermissions(block.input)
+     - allow: proceed immediately
+     - ask: pause loop, render permission dialog, wait for user response
+     - deny: return error tool_result, loop continues
   3. tool.call(block.input, context)        ← actual execution
-  4. tool.mapToolResultToToolResultBlockParam(output)  ← format result
+  4. tool.mapToolResultToToolResultBlockParam(output)  ← format result for API
 ```
+
+The permission check at step 2 is what separates the production implementation from a naive handler map. Every tool invocation passes through the permission layer, enabling granular control over what the agent is allowed to do without modifying the loop itself.
 
 ---
 
-## Core Insights
+## Core Design Points
 
-1. **Loop structure is identical**: The `while(true)` + `stop_reason` check is the same in both versions. All production complexity is in the **surrounding mechanisms**, not the loop itself.
+1. **The loop is minimal by design**: The `while(true)` + `stop_reason` check is deliberately simple. All production complexity is layered into the `State` object, tool permission system, and compaction hooks — not into the loop itself.
 
-2. **Tool interface evolution**: Teaching's `lambda` handler evolved into production's `ToolDef` interface, adding permissions, UI rendering, and feature flags. But the dispatch essence is unchanged: `name -> handler`.
+2. **Tool interface evolution**: The `ToolDef` interface adds permissions, UI rendering, and feature flags on top of the fundamental `name -> handler` dispatch. The dispatch mechanism is unchanged; the interface around each handler is richer.
 
-3. **Streaming generator**: Production uses `async function*` so the UI can render streaming output in real time instead of waiting for the complete response. This is a harness-layer UI optimization that doesn't affect agent logic.
+3. **Streaming generator**: `query` and `queryLoop` are `async function*` generators so the UI can render streaming output token by token instead of waiting for a complete response. This is a harness-layer rendering optimization that has no effect on agent reasoning logic.
 
-4. **Concurrent tool execution**: Production can execute tools concurrently when the model calls multiple tools at once; teaching version is serial.
+4. **Concurrent tool execution**: When the model emits multiple `tool_use` blocks in a single response, `runTools` executes them concurrently. Tools that don't have side-effect dependencies on each other (e.g., multiple file reads) complete faster this way.

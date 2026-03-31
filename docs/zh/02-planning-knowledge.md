@@ -1,44 +1,24 @@
-# s03-s06: 规划、子 Agent、Skill、上下文压缩 -- 源码深度拆解
-
-`s01 > s02 > [ s03 > s04 > s05 > s06 ]` → s07 > ...
+# 规划、子 Agent、Skill、上下文压缩：源码深度拆解
 
 > 对应 Claude Code 源码:
-> - s03: `tools/TodoWriteTool/`
-> - s04: `tools/AgentTool/`, `tools/AgentTool/runAgent.ts`
-> - s05: `tools/SkillTool/`, `commands.ts`
-> - s06: `services/compact/`
+> - `tools/TodoWriteTool/`
+> - `tools/AgentTool/`, `tools/AgentTool/runAgent.ts`
+> - `tools/SkillTool/`, `commands.ts`
+> - `services/compact/`
 
 ---
 
-## s03: TodoWrite -- 计划机制
+## TodoWrite -- 任务规划机制
 
-**核心洞见**: *"没有计划的 agent 走哪算哪"*
+### TodoWriteTool.ts 核心实现
 
-### 教学版 TodoManager
-
-```python
-class TodoManager:
-    def __init__(self):
-        self.items = []
-
-    def update(self, items):
-        # 验证: 最多 20 个, 只能一个 in_progress
-        validated = [validate(item) for item in items]
-        self.items = validated
-        return self.render()
-
-    def render(self):
-        icons = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
-        return "\n".join(f"{icons[i['status']]} {i['text']}" for i in self.items)
-```
-
-### 生产版 TodoWriteTool.ts
+`TodoWriteTool` 将任务列表写入全局 `AppState`，并通过 `agentId` 实现多 agent 隔离:
 
 ```typescript
 // TodoWriteTool.ts:65
 async call({ todos }, context) {
   const todoKey = context.agentId ?? getSessionId()
-  // agentId 隔离: 每个子 agent 有独立 todo 列表!
+  // agentId 隔离: 每个子 agent 有独立 todo 列表
 
   const oldTodos = appState.todos[todoKey] ?? []
   const allDone = todos.every(_ => _.status === 'completed')
@@ -54,11 +34,13 @@ async call({ todos }, context) {
 }
 ```
 
-### 生产版独有: Verification Nudge
+### Verification Nudge 机制
+
+当 agent 完成了足够多的任务但未设置验证步骤时，系统自动在 `tool_result` 中追加提醒:
 
 ```typescript
 // TodoWriteTool.ts:76
-// 当满足以下条件时, 自动提醒生成验证 agent:
+// 触发条件:
 // 1. VERIFICATION_AGENT feature flag 开启
 // 2. 是主 agent (非子 agent)
 // 3. 完成了 3+ 个任务
@@ -84,29 +66,21 @@ TodoWrite (v1)      TaskCreate/TaskUpdate (v2)
 无持久化            (内存状态)
 ```
 
+**核心文件**: `tools/TodoWriteTool/TodoWriteTool.ts`
+
 ---
 
-## s04: Subagents -- 子 Agent 派生
+## 子 Agent 派生
 
-**核心洞见**: *"大任务拆小, 每个小任务干净的上下文"*
+### runAgent 的执行链
 
-### 教学版
-
-```python
-def run_subagent(prompt):
-    # 关键: 全新的 messages[], 不继承父级历史
-    messages = [{"role": "user", "content": prompt}]
-    agent_loop(messages)  # 独立循环
-    return extract_result(messages)
-```
-
-### 生产版 AgentTool 调用链
+子 agent 使用全新的空 messages 列表，与父 agent 的对话历史完全隔离:
 
 ```
 AgentTool.call()
   └── runAgent()          ← tools/AgentTool/runAgent.ts
        ├── createSubagentContext()   ← 创建隔离上下文
-       ├── messages = []             ← 全新消息列表 (与教学版一致!)
+       ├── messages = []             ← 全新消息列表
        └── query(params)             ← 调用相同的主循环
 ```
 
@@ -134,10 +108,10 @@ export function createSubagentContext(params): ToolUseContext {
   prompt: string,               // 给子 agent 的任务
   subagent_type?: string,       // 专用 agent 类型
   model?: 'sonnet'|'opus'|'haiku',  // 模型覆盖
-  run_in_background?: boolean,  // s08: 后台执行
-  isolation?: 'worktree',       // s12: worktree 隔离
-  name?: string,                // s09: 命名 agent (可 SendMessage)
-  team_name?: string,           // s09: 团队名
+  run_in_background?: boolean,  // 后台执行
+  isolation?: 'worktree',       // worktree 隔离
+  name?: string,                // 命名 agent (可 SendMessage)
+  team_name?: string,           // 团队名
   mode?: PermissionMode,        // 权限模式
   cwd?: string,                 // 工作目录覆盖
 }
@@ -150,28 +124,18 @@ export function createSubagentContext(params): ToolUseContext {
 'general-purpose'  // 通用 agent
 'Plan'             // 规划 agent (EnterPlanMode)
 'Explore'          // 探索 agent (只读工具)
-'verification'     // 验证 agent (s03 nudge 触发)
+'verification'     // 验证 agent (Verification Nudge 触发)
 ```
+
+**核心文件**: `tools/AgentTool/AgentTool.tsx`, `tools/AgentTool/runAgent.ts`
 
 ---
 
-## s05: Skill Loading -- 按需知识加载
+## Skill Loading -- 按需知识加载
 
-**核心洞见**: *"用到什么知识, 临时加载什么知识"*
+### SkillTool 的执行方式
 
-### 教学版
-
-```python
-# skill 文件: ~/.claude/commands/{name}.md
-def invoke_skill(name, args):
-    content = read_skill_file(name)  # 读取 .md 文件
-    # 通过 tool_result 注入到对话 (不是 system prompt!)
-    return {"type": "tool_result", "content": content + args}
-```
-
-### 生产版 SkillTool.ts
-
-Skill 在生产版中以**子 agent**方式执行:
+Skill 在 Claude Code 中以**子 agent** 方式执行，skill 文件内容直接成为子 agent 的 system prompt。这与"通过 tool_result 注入内容"有本质区别：skill 获得了完全隔离的上下文。
 
 ```typescript
 // SkillTool.ts (简化)
@@ -193,7 +157,7 @@ async call({ skill, args }, context) {
 }
 ```
 
-### Skill 文件格式 (生产版)
+### Skill 文件格式
 
 ```markdown
 ---
@@ -219,30 +183,22 @@ allowed-tools: Bash, Read  (可选, 限制工具集)
 4. 内置 skill (打包在 Claude Code 中)
 ```
 
-### 与教学版的关键差异
+### Skill 与直接注入的区别
 
-| 特性 | 教学版 | 生产版 |
-|------|--------|--------|
-| 注入方式 | tool_result 内容 | 子 agent system prompt |
+| 特性 | 直接注入 tool_result | Skill (子 agent) |
+|------|---------------------|-----------------|
+| 注入方式 | 内容插入当前对话 | 子 agent system prompt |
 | 执行 | 同一 agent 继续 | 独立子 agent |
 | 上下文 | 共享 | 隔离 (干净 messages[]) |
 | 发现 | 手动路径 | 多路径自动发现 |
 
+**核心文件**: `tools/SkillTool/SkillTool.ts`, `commands.ts`
+
 ---
 
-## s06: Context Compact -- 上下文压缩
+## 上下文压缩 (Context Compact)
 
-**核心洞见**: *"上下文总会满, 要有办法腾地方"*
-
-### 教学版三层策略
-
-```
-层 1: 截断 (简单删除旧消息)
-层 2: LLM 摘要压缩
-层 3: 微压缩 (只压缩工具结果)
-```
-
-### 生产版压缩架构
+### 压缩架构
 
 ```
 services/compact/
@@ -306,7 +262,7 @@ type SystemCompactBoundaryMessage = {
 }
 ```
 
-主对话的消息结构压缩后:
+压缩前后的消息结构对比:
 ```
 压缩前: [msg1, msg2, ..., msg100, msg101, msg102]
 压缩后: [boundary(摘要), msg98, msg99, msg100, msg101, msg102]
@@ -325,28 +281,27 @@ if (warningState === 'compact_needed' && isAutoCompactEnabled()) {
 }
 ```
 
-### 与教学版的关键差异
+### 压缩策略对比
 
-| 特性 | 教学版 | 生产版 |
-|------|--------|--------|
-| 触发 | 手动调用 | 自动 (token 阈值) |
-| 摘要生成 | 同一 agent | `runForkedAgent()` (隔离) |
-| 边界标记 | 无 | `SystemCompactBoundaryMessage` |
-| 压缩策略 | 3 层手动选择 | 自动选择最合适策略 |
-| 恢复 | 无 | `reactiveCompact` 处理 prompt_too_long |
+| 特性 | autoCompact | reactiveCompact | microCompact |
+|------|-------------|-----------------|-------------|
+| 触发时机 | token 阈值 | prompt_too_long 错误 | 工具输出过大 |
+| 压缩范围 | 整个对话历史 | 整个对话历史 | 仅工具输出 |
+| 使用 forked agent | 是 | 是 | 否 |
+
+**核心文件**: `services/compact/autoCompact.ts`, `services/compact/compact.ts`
 
 ---
 
-## 阶段总结: 规划与知识层
+## 这一层的整体设计逻辑
 
-这四个课程构成了 harness 的 **认知层**:
+这四个机制共同构成了 harness 的**认知层**:
 
 ```
-s03 TodoWrite    → agent 知道自己在做什么 (计划)
-s04 Subagents   → agent 能把任务分给子 agent (委托)
-s05 Skills      → agent 能按需获取专业知识 (知识)
-s06 Compact     → agent 能在长任务中保持记忆 (记忆)
+TodoWrite    → agent 能追踪自己的工作状态 (计划)
+Subagents   → agent 能将子任务委托给独立执行单元 (委托)
+Skills      → agent 能按需加载专业指令和领域知识 (知识)
+Compact     → agent 能在长任务中维持有效上下文 (记忆)
 ```
 
-**共同模式**: 每个机制都是在 **不改变核心循环** 的前提下, 给 agent 增加一种新能力。
-这正是 harness 工程的精髓。
+每个机制的共同模式: 在**不修改核心 agent loop** 的前提下，通过工具和 harness 扩展 agent 的能力边界。

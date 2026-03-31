@@ -1,54 +1,29 @@
-# s07-s12: Persistence, Background Tasks, Teams, Worktree Isolation -- Production Deep Dive
+# Persistence, Background Tasks, Teams, Worktree Isolation -- Production Deep Dive
 
-`s01-s06 > [ s07 > s08 > s09 > s10 > s11 > s12 ]`
-
-> Corresponding Claude Code source:
-> - s07: `Task.ts`, `tasks/`, `utils/task/`
-> - s08: `tasks/LocalShellTask/`, `tasks/LocalAgentTask/`
-> - s09: `utils/teammateMailbox.ts`, `tools/SendMessageTool/`
-> - s10: `tools/SendMessageTool/SendMessageTool.ts`, `coordinator/`
-> - s11: `tasks/InProcessTeammateTask/`, `utils/swarm/`
-> - s12: `utils/worktree.ts`, `tools/EnterWorktreeTool/`
+> Source files:
+> - `Task.ts`, `tasks/`, `utils/task/`
+> - `tasks/LocalShellTask/`, `tasks/LocalAgentTask/`
+> - `utils/teammateMailbox.ts`, `tools/SendMessageTool/`
+> - `tools/SendMessageTool/SendMessageTool.ts`, `coordinator/`
+> - `tasks/InProcessTeammateTask/`, `utils/swarm/`
+> - `utils/worktree.ts`, `tools/EnterWorktreeTool/`
 
 ---
 
-## s07: Task System -- File-Persisted Task Graph
+## Task System -- File-Persisted Task Graph
 
-**Core insight**: *"Break big goals into small tasks, order them, persist to disk"*
+### Two parallel task systems
 
-### Teaching version
+Claude Code runs two distinct task systems simultaneously:
 
-```python
-@dataclass
-class Task:
-    id: str
-    subject: str
-    status: str  # pending | in_progress | completed
-    blocked_by: list[str]
-
-class TaskManager:
-    def __init__(self, path="tasks.json"):
-        self.path = path
-        self.tasks = self.load()
-
-    def create(self, subject, blocked_by=None): ...
-    def update(self, id, status): ...
-    def list(self): ...
-    # writes to tasks.json after every operation
-```
-
-### Production task architecture
-
-Two parallel task systems:
-
-**System 1: TodoWrite/TaskCreate (agent internal tasks)**
+**System 1: TodoWrite/TaskCreate (agent planning tasks)**
 ```typescript
 // AppState.todos — in-memory task list
 // Managed via TodoWriteTool / TaskCreateTool
 // Purpose: agent tracks its own work steps
 ```
 
-**System 2: Task framework (runtime tasks)**
+**System 2: Task framework (runtime execution tasks)**
 ```typescript
 interface Task {
   name: string
@@ -64,10 +39,12 @@ type TaskStateBase = {
 }
 ```
 
+System 1 is the agent's internal planning surface — what work needs to be done. System 2 is the runtime execution layer — what is currently running. They are related but independent: a planning task in `AppState.todos` is not the same entity as a runtime `Task` in `AppState.tasks`.
+
 ### Dependency graph (TaskCreate/TaskUpdate)
 
 ```typescript
-// Corresponds to teaching version's blocked_by field
+// TaskCreate supports blockedBy relationships
 TaskCreate({ subject: "Run tests", blockedBy: ["task-1", "task-2"] })
 
 // State transitions:
@@ -77,29 +54,9 @@ TaskCreate({ subject: "Run tests", blockedBy: ["task-1", "task-2"] })
 
 ---
 
-## s08: Background Tasks -- Background Execution
+## Background Tasks -- Non-Blocking Execution
 
-**Core insight**: *"Run slow operations in the background; the agent keeps thinking"*
-
-### Teaching version
-
-```python
-import threading
-from queue import Queue
-
-notification_queue = Queue()
-
-def run_background(command, task_id):
-    def worker():
-        result = subprocess.run(command)
-        notification_queue.put(f"Task {task_id}: {result.returncode}")
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    return task_id
-```
-
-### Production LocalShellTask
+### LocalShellTask
 
 ```typescript
 // LocalShellTask.tsx (simplified)
@@ -115,7 +72,7 @@ export function createLocalShellTask(command, description, agentId) {
 
   // Stall Watchdog — detect interactive prompts
   startStallWatchdog(taskId, description, ...)
-  // If 45s no output + last line looks like a prompt → send notification
+  // If 45s with no output + last line matches prompt pattern → send notification
 
   proc.on('exit', (code) => {
     enqueuePendingNotification(
@@ -131,7 +88,9 @@ export function createLocalShellTask(command, description, agentId) {
 }
 ```
 
-### Stall Watchdog -- production-only
+Writing output to disk rather than holding it in memory allows background tasks to run indefinitely without consuming the main process's memory. The `output_file` path in the notification tells the main agent where to read results — it can use `FileReadTool` to retrieve them at any time.
+
+### Stall Watchdog
 
 ```typescript
 // LocalShellTask.tsx:32
@@ -155,42 +114,32 @@ function startStallWatchdog(taskId, description) {
 }
 ```
 
+The watchdog runs on a 5-second poll interval and checks two conditions: the output file has not grown in 45 seconds (stalled), and the last line of output matches a known interactive-prompt pattern. Both conditions must be true before a notification fires — this avoids false positives from programs that legitimately pause between output bursts.
+
 ---
 
-## s09: Agent Teams -- Team Collaboration
+## Agent Teams -- Filesystem Mailbox Protocol
 
-**Core insight**: *"When the task is too big for one, delegate to teammates"*
-
-### Teaching version mailbox protocol
-
-```python
-# Mailbox file: ~/.claude/teams/{team}/inboxes/{agent}.jsonl
-def write_to_mailbox(to, message, team):
-    path = inbox_path(to, team)
-    with open(path, 'a') as f:
-        f.write(json.dumps({"from": self_name, "text": message}) + '\n')
-```
-
-### Production teammateMailbox.ts
+### Mailbox structure
 
 ```typescript
 // Mailbox path: ~/.claude/teams/{team}/inboxes/{agent}.json
-// Note: production uses .json (array), teaching uses .jsonl (lines)
+// Note: stored as JSON array, not JSONL
 
 export type TeammateMessage = {
   from: string
   text: string
   timestamp: string
   read: boolean
-  color?: string    // sender color (UI differentiation)
+  color?: string    // sender color for UI differentiation
   summary?: string  // 5-10 word preview
 }
 
-// Write to mailbox (with file lock!)
+// Write to mailbox (with file lock to prevent concurrent write conflicts)
 export async function writeToMailbox(to, message, teamName) {
   const inboxPath = getInboxPath(to, teamName)
 
-  // File lock: prevent concurrent write conflicts between multiple Claude processes
+  // File lock: prevents race conditions between multiple Claude processes
   await lockfile.lock(inboxPath, {
     retries: { retries: 10, minTimeout: 5, maxTimeout: 100 }
   })
@@ -204,36 +153,27 @@ export async function writeToMailbox(to, message, teamName) {
 }
 ```
 
-### SendMessageTool -- the tool for sending messages
+The filesystem mailbox design means multiple Claude processes — which may be separate OS processes — can communicate without a shared in-memory bus. The file lock with retry logic handles the race condition where two agents attempt to append to the same inbox simultaneously.
+
+### SendMessageTool delivery targets
 
 ```typescript
-// Sending targets:
-// - Teammate name: "worker-1"
-// - Broadcast: "*"
+// Delivery targets:
+// - Named teammate: "worker-1"
+// - Broadcast to all: "*"
 // - Main session: "lead"
 
-// Sending methods:
-// 1. Write to mailbox file (filesystem)
-// 2. Inject into InProcessTeammate's pendingUserMessages (memory)
-// 3. Send to remote peer via ReplBridge (network)
+// Delivery methods:
+// 1. Write to mailbox file (filesystem — for cross-process agents)
+// 2. Inject into InProcessTeammate's pendingUserMessages (memory — for in-process agents)
+// 3. Send to remote peer via ReplBridge (network — for remote agents)
 ```
 
 ---
 
-## s10: Team Protocols -- Unified Communication Rules
+## Team Protocols -- Structured Communication
 
-**Core insight**: *"Teammates need shared communication rules"*
-
-### Teaching version FSM
-
-```python
-class Message:
-    type: str  # shutdown_request | shutdown_response | plan_approval_request | ...
-    request_id: str
-    payload: dict
-```
-
-### Production StructuredMessage
+### StructuredMessage schema
 
 ```typescript
 // SendMessageTool.ts:46
@@ -246,7 +186,7 @@ const StructuredMessage = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('shutdown_response'),
     request_id: z.string(),
-    approve: semanticBoolean(),  // accepts multiple boolean representations: "yes"/"true"/true
+    approve: semanticBoolean(),  // accepts: "yes"/"true"/true
     reason: z.string().optional(),
   }),
   // Plan approval protocol
@@ -259,6 +199,8 @@ const StructuredMessage = z.discriminatedUnion('type', [
 ])
 ```
 
+`semanticBoolean()` is a custom Zod type that accepts multiple representations of true/false — string `"yes"`, string `"true"`, and boolean `true` all parse as truthy. This accommodates the reality that LLMs may produce slightly varied representations.
+
 ### Shutdown protocol flow
 
 ```
@@ -267,8 +209,8 @@ Lead                          Teammate
  |     type: "shutdown_request", |
  |     reason: "task done"       |
  |   }) -----------------------> |
- |                               | (teammate decides whether to accept)
- |                               | (can reject: "I'm in the middle of X")
+ |                               | (teammate decides whether to accept;
+ |                               |  can reject if currently mid-operation)
  |<-- SendMessage({              |
  |      type: "shutdown_response"|
  |      approve: true            |
@@ -293,33 +235,16 @@ Teammate (plan mode)          Lead
  | (teammate begins executing)   |
 ```
 
+Plan approval prevents teammates running in plan mode from taking action until the lead (or the user, via the lead) has reviewed and approved the proposed approach. This is a safety mechanism for high-stakes or irreversible operations.
+
 ---
 
-## s11: Autonomous Agents -- Self-Organizing Teams
+## Autonomous Agents -- Self-Organizing Teams
 
-**Core insight**: *"Teammates scan the board and claim tasks themselves"*
-
-### Teaching version idle loop
-
-```python
-def teammate_main_loop(agent):
-    while True:
-        messages = read_mailbox()
-        if messages:
-            for msg in messages:
-                handle_message(msg)
-        else:
-            task = claim_available_task()
-            if task:
-                execute_task(task)
-            else:
-                time.sleep(IDLE_INTERVAL)
-```
-
-### Production InProcessTeammateTask
+### InProcessTeammateTask
 
 ```typescript
-// In-process teammate — isolated via AsyncLocalStorage (no new process needed!)
+// In-process teammate — isolated via AsyncLocalStorage (no new OS process needed)
 export const InProcessTeammateTask: Task = {
   name: 'InProcessTeammateTask',
   type: 'in_process_teammate',
@@ -330,11 +255,13 @@ export const InProcessTeammateTask: Task = {
 
 type InProcessTeammateTaskState = TaskStateBase & {
   status: 'running' | 'idle' | 'completed' | 'failed' | 'stopped'
-  pendingUserMessages: string[]  // pending message queue
+  pendingUserMessages: string[]  // queued inbound messages
   messages: Message[]            // conversation history (for UI display)
   shutdownRequested: boolean
 }
 ```
+
+`AsyncLocalStorage` provides context isolation between concurrent in-process agents without spawning separate OS processes. Each teammate's state is stored in `AppState.tasks` keyed by `taskId`, so the UI can display any teammate's current messages and status.
 
 ### Message injection mechanism
 
@@ -342,7 +269,7 @@ type InProcessTeammateTaskState = TaskStateBase & {
 // InProcessTeammateTask.tsx:68
 export function injectUserMessageToTeammate(taskId, message, setAppState) {
   updateTaskState<InProcessTeammateTaskState>(taskId, setAppState, task => {
-    if (isTerminalTaskStatus(task.status)) return task  // ignore if terminated
+    if (isTerminalTaskStatus(task.status)) return task  // ignore if already done
 
     return {
       ...task,
@@ -353,49 +280,42 @@ export function injectUserMessageToTeammate(taskId, message, setAppState) {
 }
 ```
 
-### Autonomous claiming -- utils/swarm/
+Messages are added to two places: `pendingUserMessages` (the queue the teammate's loop polls) and `messages` (the display history shown in the UI). The cap on `messages` prevents the display history from growing without bound.
+
+### Autonomous task claiming (utils/swarm/)
 
 ```typescript
-// Teammate autonomous claiming implementation:
-// 1. Teammate has TaskList + TaskGet + TaskUpdate tools
-// 2. When idle, proactively calls TaskList to check for pending tasks
-// 3. Calls TaskUpdate(status: "in_progress") to claim a task
-// 4. After completion, TaskUpdate(status: "completed")
-// 5. Back to step 2
+// Teammate autonomous claiming behavior:
+// 1. Teammate is provisioned with TaskList + TaskGet + TaskUpdate tools
+// 2. When idle, proactively calls TaskList to find pending tasks
+// 3. Calls TaskUpdate(status: "in_progress") to claim a task atomically
+// 4. Executes the task
+// 5. Calls TaskUpdate(status: "completed")
+// 6. Returns to step 2
 ```
+
+The claim operation (step 3) uses an optimistic write — the first teammate to call `TaskUpdate` with `in_progress` wins. This is not a distributed lock, so in theory two teammates could claim the same task under high concurrency. The swarm utilities handle de-duplication.
 
 ---
 
-## s12: Worktree Isolation -- Directory Isolation
+## Worktree Isolation -- Filesystem Isolation
 
-**Core insight**: *"Each works in its own directory, no interference"*
-
-### Teaching version
-
-```python
-def create_worktree(task_id):
-    branch = f"agent-{task_id}"
-    path = f".claude/worktrees/{task_id}"
-    subprocess.run(["git", "worktree", "add", path, "-b", branch])
-    return {"path": path, "branch": branch}
-```
-
-### Production worktree.ts
+### worktree.ts
 
 ```typescript
 export async function createAgentWorktree(slug: string) {
-  // 1. Security validation (prevent path traversal!)
+  // 1. Security validation (prevent path traversal)
   validateWorktreeSlug(slug)
   // - Max 64 characters
-  // - Each segment only allows [a-zA-Z0-9._-]
+  // - Each path segment: [a-zA-Z0-9._-] only
   // - Forbids "." and ".." segments
 
-  // 2. Create git worktree
+  // 2. Create git worktree on a new branch
   const worktreePath = join(getCwd(), '.claude', 'worktrees', slug)
   const branchName = `claude-worktree-${slug}`
   await execFileNoThrow('git', ['worktree', 'add', worktreePath, '-b', branchName])
 
-  // 3. Copy .claude/settings.json (inherit parent settings)
+  // 3. Copy .claude/settings.json (inherit parent configuration)
   await copyFile(
     join(getCwd(), '.claude', 'settings.json'),
     join(worktreePath, '.claude', 'settings.json')
@@ -404,7 +324,7 @@ export async function createAgentWorktree(slug: string) {
   return { path: worktreePath, branch: branchName }
 }
 
-// Cleanup: auto-delete if no changes
+// Auto-cleanup: delete worktree and branch if no changes were made
 export async function removeAgentWorktree(path, branch) {
   const hasChanges = await hasWorktreeChanges(path, branch)
   if (!hasChanges) {
@@ -413,6 +333,8 @@ export async function removeAgentWorktree(path, branch) {
   }
 }
 ```
+
+`validateWorktreeSlug` is a critical security boundary: without it, a malicious or buggy `slug` value like `../../.ssh` could cause the worktree to be created outside the project directory. The allowlist approach (only `[a-zA-Z0-9._-]`) is stricter than a denylist and prevents any path traversal.
 
 ### AgentTool worktree integration
 
@@ -434,30 +356,27 @@ if (input.isolation === 'worktree') {
 
 ---
 
-## Phase Summary: Persistence & Teams Layer
+## The Persistence & Teams Layer
 
 ```
-s07 Task System     → agent remembers goals (cross-conversation persistence)
-s08 Background      → agent can execute concurrently (non-blocking main loop)
-s09 Agent Teams     → agent can delegate to teammates (horizontal scaling)
-s10 Team Protocols  → teammates have standardized communication (coordination)
-s11 Autonomous      → teammates self-assign tasks (decentralized)
-s12 Worktree        → teammates don't interfere (isolated execution)
+Task System      → agent tracks goals across conversation turns (persistence)
+Background Tasks → agent issues long-running commands without blocking (concurrency)
+Agent Teams      → agent delegates to specialized teammates (horizontal scaling)
+Team Protocols   → teammates coordinate with standardized message types (coordination)
+Autonomous Teams → teammates self-assign from a shared task queue (decentralization)
+Worktree         → each teammate operates in an isolated filesystem context (safety)
 ```
 
-**Core evolution**:
+**Capability evolution**:
 ```
-s01 Single agent, single conversation
-  ↓ s07 Persistent goals
-  ↓ s08 Concurrent execution
-  ↓ s09 Multiple agents
-  ↓ s10 Coordination protocol
-  ↓ s11 Self-organizing
-  ↓ s12 Isolated execution
-Result: Autonomous multi-agent team, parallel complex task processing
+Single agent, single conversation
+  ↓ Persistent goals (task system)
+  ↓ Concurrent execution (background tasks)
+  ↓ Multiple agents (team system)
+  ↓ Coordination protocol (structured messages)
+  ↓ Self-organizing (autonomous claiming)
+  ↓ Isolated execution (worktree)
+Result: Autonomous multi-agent team processing complex parallel tasks
 ```
 
-**Essential difference between production and teaching**:
-- Teaching: Shows the **essence of the mechanism** (minimal implementation)
-- Production: Adds **engineering robustness** on top (locks, validation, UI, error recovery)
-- Core patterns 100% identical — this is learn-claude-code's central thesis
+Each layer adds a capability without modifying the core loop or the layers below it. The worktree mechanism does not need to know about the mailbox protocol; the mailbox protocol does not need to know about context compaction. Each concern is encapsulated and composable.

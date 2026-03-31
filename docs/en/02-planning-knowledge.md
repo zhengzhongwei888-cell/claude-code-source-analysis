@@ -1,50 +1,28 @@
-# s03-s06: Planning, Subagents, Skills, Context Compaction -- Production Deep Dive
+# Planning, Subagents, Skills, Context Compaction -- Production Deep Dive
 
-`s01 > s02 > [ s03 > s04 > s05 > s06 ]` → s07 > ...
-
-> Corresponding Claude Code source:
-> - s03: `tools/TodoWriteTool/`
-> - s04: `tools/AgentTool/`, `tools/AgentTool/runAgent.ts`
-> - s05: `tools/SkillTool/`, `commands.ts`
-> - s06: `services/compact/`
+> Source files:
+> - `tools/TodoWriteTool/`
+> - `tools/AgentTool/`, `tools/AgentTool/runAgent.ts`
+> - `tools/SkillTool/`, `commands.ts`
+> - `services/compact/`
 
 ---
 
-## s03: TodoWrite -- Planning Mechanism
+## TodoWrite -- Planning Mechanism
 
-**Core insight**: *"An agent without a plan drifts"*
-
-### Teaching version TodoManager
-
-```python
-class TodoManager:
-    def __init__(self):
-        self.items = []
-
-    def update(self, items):
-        # Validate: max 20 items, only one in_progress at a time
-        validated = [validate(item) for item in items]
-        self.items = validated
-        return self.render()
-
-    def render(self):
-        icons = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
-        return "\n".join(f"{icons[i['status']]} {i['text']}" for i in self.items)
-```
-
-### Production TodoWriteTool.ts
+### TodoWriteTool.ts
 
 ```typescript
 // TodoWriteTool.ts:65
 async call({ todos }, context) {
   const todoKey = context.agentId ?? getSessionId()
-  // Isolation: each subagent has its own todo list!
+  // Isolation: each subagent has its own todo list keyed by agentId
 
   const oldTodos = appState.todos[todoKey] ?? []
   const allDone = todos.every(_ => _.status === 'completed')
-  const newTodos = allDone ? [] : todos  // clear list when all done
+  const newTodos = allDone ? [] : todos  // clear list when all tasks are done
 
-  // Write to global AppState (React reactive, UI updates in real time)
+  // Write to global AppState (React reactive — UI updates in real time)
   context.setAppState(prev => ({
     ...prev,
     todos: { ...prev.todos, [todoKey]: newTodos },
@@ -54,75 +32,72 @@ async call({ todos }, context) {
 }
 ```
 
-### Production-only: Verification Nudge
+The `todoKey` uses `agentId` when present, falling back to the session ID for the main agent. This means each spawned subagent has a completely isolated todo list — a subagent completing its own tasks does not affect the parent's task view.
+
+### Verification Nudge
 
 ```typescript
 // TodoWriteTool.ts:76
-// Auto-reminder to spawn a verification agent when:
-// 1. VERIFICATION_AGENT feature flag is on
-// 2. This is the main agent (not a subagent)
-// 3. 3+ tasks completed
-// 4. No task containing "verif" (no verification step)
+// Conditions for triggering the nudge:
+// 1. VERIFICATION_AGENT feature flag is enabled
+// 2. This is the main agent (context.agentId is null)
+// 3. 3+ tasks have been completed
+// 4. No task contains "verif" (no explicit verification step present)
 if (feature('VERIFICATION_AGENT') && !context.agentId && allDone && todos.length >= 3
     && !todos.some(t => /verif/i.test(t.content))) {
   verificationNudgeNeeded = true
-  // Appends to tool_result:
+  // Appended to tool_result:
   // "spawn the verification agent (subagent_type="verification")
   //  You cannot self-assign PARTIAL by listing caveats"
 }
 ```
 
+The nudge is injected into the `tool_result` content itself, so the model reads it immediately as part of processing the `TodoWrite` response. It prompts without hard-forcing — the model decides whether to act on it.
+
 ### TodoV2: TaskCreate/TaskUpdate
 
-Production also has a newer task system (controlled by `isTodoV2Enabled()`):
+Production also ships a newer task system gated on `isTodoV2Enabled()`:
 
 ```
 TodoWrite (v1)          TaskCreate/TaskUpdate (v2)
 ==============          ==========================
-Single tool write       Separate Create/Update/Get/List
+Single tool write       Separate Create/Update/Get/List operations
 No dependencies         blockedBy/blocks dependency graph
+Simple status           Rich state transitions
 ```
 
 ---
 
-## s04: Subagents -- Subagent Spawning
+## Subagents -- Subagent Spawning
 
-**Core insight**: *"Break big tasks down; each subtask gets a clean context"*
-
-### Teaching version
-
-```python
-def run_subagent(prompt):
-    # Key: fresh messages[], doesn't inherit parent history
-    messages = [{"role": "user", "content": prompt}]
-    agent_loop(messages)  # independent loop
-    return extract_result(messages)
-```
-
-### Production AgentTool call chain
+### AgentTool call chain
 
 ```
 AgentTool.call()
   └── runAgent()          ← tools/AgentTool/runAgent.ts
        ├── createSubagentContext()   ← create isolated context
-       ├── messages = []             ← fresh message list (same as teaching!)
+       ├── messages = []             ← fresh message list (no parent history)
        └── query(params)             ← calls the same main loop
 ```
 
-### createSubagentContext -- the key to isolation
+Each subagent starts with an empty `messages` array. It does not inherit the parent agent's conversation history. This clean-context design is intentional: the parent passes a focused `prompt` rather than its entire message history, preventing context bloat and giving the subagent a well-defined task scope.
+
+### createSubagentContext -- isolation mechanism
 
 ```typescript
 // utils/forkedAgent.ts (simplified)
 export function createSubagentContext(params): ToolUseContext {
   return {
-    agentId: createAgentId(),          // unique ID
+    agentId: createAgentId(),          // unique ID for this subagent
     cwd: params.cwd ?? getCwd(),       // working directory (overridable)
-    tools: assembleToolPool(params),   // reassemble tool pool
+    tools: assembleToolPool(params),   // fresh tool pool assembly
     fileStateCache: cloneFileStateCache(parent.fileStateCache),  // independent file cache
     // ... other isolated fields
   }
 }
 ```
+
+The tool pool is reassembled for the subagent context, meaning the subagent can be given a restricted or differently configured tool set. The `fileStateCache` is cloned so file reads in the subagent don't interfere with the parent's cached state.
 
 ### AgentTool full input schema
 
@@ -131,47 +106,34 @@ export function createSubagentContext(params): ToolUseContext {
 {
   description: string,          // 3-5 word description (shown in UI)
   prompt: string,               // task for the subagent
-  subagent_type?: string,       // specialized agent type
+  subagent_type?: string,       // specialized agent type (general-purpose, Plan, Explore...)
   model?: 'sonnet'|'opus'|'haiku',
-  run_in_background?: boolean,  // s08: background execution
-  isolation?: 'worktree',       // s12: worktree isolation
-  name?: string,                // s09: named agent (can SendMessage to it)
-  team_name?: string,           // s09: team name
-  mode?: PermissionMode,        // permission mode
+  run_in_background?: boolean,  // background execution (non-blocking)
+  isolation?: 'worktree',       // worktree isolation
+  name?: string,                // named agent (can receive SendMessage)
+  team_name?: string,           // team membership
+  mode?: PermissionMode,        // permission mode override
   cwd?: string,                 // working directory override
 }
 ```
 
 ---
 
-## s05: Skill Loading -- On-Demand Knowledge
+## Skill Loading -- On-Demand Knowledge
 
-**Core insight**: *"Load knowledge when you need it, not upfront"*
+### SkillTool.ts
 
-### Teaching version
-
-```python
-# skill file: ~/.claude/commands/{name}.md
-def invoke_skill(name, args):
-    content = read_skill_file(name)
-    # Inject via tool_result (not system prompt!)
-    return {"type": "tool_result", "content": content + args}
-```
-
-### Production SkillTool.ts
-
-Skills run as **subagents** in production:
+Skills execute as subagents. The skill file's body becomes the subagent's system prompt:
 
 ```typescript
 async call({ skill, args }, context) {
-  // 1. Find skill file (local + MCP + built-in)
+  // 1. Locate skill file (local + MCP + built-in, in priority order)
   const command = findCommand(skill, getAllCommands(context))
 
   // 2. Parse frontmatter
   const { content, model, description } = parseFrontmatter(command.content)
 
-  // 3. Run skill as subagent
-  // skill content → subagent's system prompt
+  // 3. Run skill as subagent — skill content becomes the system prompt
   yield* runAgent({
     systemPrompt: content,
     messages: [createUserMessage(args)],
@@ -180,7 +142,9 @@ async call({ skill, args }, context) {
 }
 ```
 
-### Skill file format (production)
+Running skills as subagents rather than injecting them into the current context means each skill invocation runs in a clean context with isolated tool permissions and message history. The parent loop continues from where it left off after the skill completes.
+
+### Skill file format
 
 ```markdown
 ---
@@ -196,30 +160,20 @@ Specific instructions, workflows, domain knowledge...
 Use $ARGUMENTS to reference arguments passed at invocation.
 ```
 
-### Key differences from teaching version
+### Skill injection method vs direct execution
 
-| Feature | Teaching | Production |
-|---------|---------|------------|
-| Injection method | tool_result content | Subagent system prompt |
-| Execution | Same agent continues | Independent subagent |
-| Context | Shared | Isolated (clean messages[]) |
-| Discovery | Manual path | Multi-path auto-discovery |
+| Property | Approach |
+|----------|----------|
+| Injection method | Skill content becomes subagent system prompt |
+| Execution model | Independent subagent with its own query loop |
+| Context | Isolated (clean `messages[]`, fresh tool pool) |
+| Discovery | Multi-path: project → user → MCP → built-in |
 
 ---
 
-## s06: Context Compact -- Context Compaction
+## Context Compaction -- Managing Context Window
 
-**Core insight**: *"Context will fill up; you need a way to make room"*
-
-### Teaching version three-layer strategy
-
-```
-Layer 1: Truncation (simple delete old messages)
-Layer 2: LLM summary compaction
-Layer 3: Micro-compact (tool results only)
-```
-
-### Production compact architecture
+### Compact module architecture
 
 ```
 services/compact/
@@ -235,8 +189,8 @@ services/compact/
 ```typescript
 // autoCompact.ts:33
 export function getEffectiveContextWindowSize(model: string): number {
-  // Context window - tokens reserved for compaction summary
-  // p99.99 of compact summaries is 17,387 tokens, reserve 20,000
+  // Reserve space for compaction summary output
+  // p99.99 of compact summaries is 17,387 tokens — reserve 20,000
   const reserved = Math.min(getMaxOutputTokensForModel(model), 20_000)
   return getContextWindowForModel(model) - reserved
 }
@@ -245,12 +199,14 @@ export function getEffectiveContextWindowSize(model: string): number {
 // CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000
 ```
 
+The effective window size is calculated by subtracting a reserved budget from the model's total context window. The reservation ensures there is always room to generate the compaction summary — without this, a near-full context could fail to compact because there is no headroom for the summary itself.
+
 ### Compaction flow (compact.ts)
 
 ```typescript
 export async function compactConversation(messages, params) {
   const analysis = analyzeContext(messages)
-  // forked agent generates summary (key: doesn't pollute main conversation!)
+  // A forked agent generates the summary — this does not pollute the main conversation
   const summary = await runForkedAgent({
     prompt: buildCompactPrompt(analysis),
     messages: messagesToSummarize,
@@ -260,25 +216,34 @@ export async function compactConversation(messages, params) {
 }
 ```
 
-**Message structure after compaction**:
+**Message structure before and after compaction**:
 ```
 Before: [msg1, msg2, ..., msg100, msg101, msg102]
 After:  [boundary(summary), msg98, msg99, msg100, msg101, msg102]
                 ↑ contains summary of msg1-msg97
 ```
 
+Using a forked agent to generate the summary is a deliberate design choice: the summary is produced by a separate query that does not appear in the main conversation's message list, so the main loop's context is not polluted with the compaction process itself.
+
+### Compaction variants
+
+| Variant | Trigger | Scope |
+|---------|---------|-------|
+| `autoCompact` | Token count approaches effective window | Full conversation summarization |
+| `reactiveCompact` | `prompt_too_long` API error | Emergency compaction after rejection |
+| `microCompact` | Tool output size | Tool results only |
+
 ---
 
-## Phase Summary: Planning & Knowledge Layer
+## The Planning & Knowledge Layer
 
-These four sessions form the harness's **cognitive layer**:
+These four components form the agent's cognitive capabilities:
 
 ```
-s03 TodoWrite    → agent knows what it's doing (planning)
-s04 Subagents   → agent can delegate to subagents (delegation)
-s05 Skills      → agent can acquire domain knowledge on demand (knowledge)
-s06 Compact     → agent can maintain memory across long tasks (memory)
+TodoWrite     → agent tracks what it is doing (planning)
+Subagents     → agent delegates to isolated contexts (delegation)
+Skills        → agent loads domain knowledge on demand (knowledge)
+Compaction    → agent maintains coherence over long tasks (memory)
 ```
 
-**Common pattern**: Each mechanism adds a new capability to the agent **without changing the core loop**.
-This is the essence of harness engineering.
+Each mechanism extends agent capability without modifying the core loop. `TodoWrite` writes to `AppState`. `AgentTool` spawns a new `query` call. `SkillTool` wraps a skill file in a subagent. `autoCompact` rewrites `state.messages` in place. The loop itself is unaware of these mechanisms — they operate through the tool result and state update paths that the loop already handles.

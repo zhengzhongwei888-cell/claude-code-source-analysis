@@ -1,7 +1,6 @@
 # Claude Code Internal Mechanisms -- Deep Dive
 
-> Topics: State management, tool hooks, query engine, UI components, command logic
-> Corresponding Claude Code source (TypeScript/Bun)
+> Topics: State management, tool permission hooks, query engine, UI components, command logic, feature flags
 
 ---
 
@@ -20,12 +19,12 @@ state/
 
 ### AppState type structure
 
-AppState is Claude Code's **global single source of truth**, containing all runtime data:
+`AppState` is Claude Code's global single source of truth, containing all runtime data:
 
 ```typescript
 // AppStateStore.ts:89
 type AppState = DeepImmutable<{
-  // Base config
+  // Base configuration
   settings: SettingsJson          // user settings (settings.json)
   verbose: boolean
   mainLoopModel: ModelSetting     // current model
@@ -40,8 +39,8 @@ type AppState = DeepImmutable<{
 
   // Multi-agent collaboration
   agentNameRegistry: Map<string, AgentId>  // named agent registry
-  foregroundedTaskId?: string              // foregrounded task ID
-  viewingAgentTaskId?: string              // teammate being viewed
+  foregroundedTaskId?: string              // currently foregrounded task
+  viewingAgentTaskId?: string              // teammate currently displayed
 
   // Task system
   tasks: { [taskId: string]: TaskState }
@@ -54,7 +53,7 @@ type AppState = DeepImmutable<{
     resources: Record<string, ServerResource[]>
   }
 
-  // Todos (s03/s07)
+  // Todos
   todos: { [agentId: string]: TodoList }
 
   // Bridge (remote connection)
@@ -65,6 +64,8 @@ type AppState = DeepImmutable<{
   speculation: SpeculationState
 }>
 ```
+
+`DeepImmutable<T>` wraps the entire state tree as readonly at the type level, enforcing the pattern that state is replaced rather than mutated. All updates go through `setAppState`, which calls the `setState` function that notifies React subscribers.
 
 ### Store implementation pattern
 
@@ -82,7 +83,7 @@ export function createStore(initialState: AppState, onChange?) {
       const oldState = state
       state = newState
       onChange?.({ newState, oldState })
-      // Notify all subscribers (React re-render)
+      // Notify all React subscribers — triggers re-render
       listeners.forEach(l => l())
     },
     subscribe: (listener) => {
@@ -92,6 +93,8 @@ export function createStore(initialState: AppState, onChange?) {
   }
 }
 ```
+
+This is a standard `useSyncExternalStore`-compatible store: it maintains a subscriber set and notifies all subscribers synchronously after every state update. React's concurrent rendering can call `getState()` at any time to check whether a re-render is needed.
 
 ### State update pattern
 
@@ -109,21 +112,23 @@ updateTaskState<LocalShellTaskState>(taskId, setAppState, task => ({
 }))
 ```
 
-### Correspondence to teaching versions
+The functional update form (`prev => ...`) is used throughout to avoid stale closure issues: the updater always receives the current state at the time of the update, not the state captured when the closure was created.
+
+### State mapping across systems
 
 ```
-Teaching TodoManager.items (memory)
+TodoManager (in-memory items)
   ↓ corresponds to
-Production AppState.todos[agentId] (React reactive state)
+AppState.todos[agentId] (React reactive state, per-agent isolation)
 
-Teaching TaskManager.tasks (file)
+TaskManager (file-persisted tasks)
   ↓ corresponds to
-Production AppState.tasks[taskId] (memory + optional persistence)
+AppState.tasks[taskId] (in-memory with optional persistence)
 ```
 
 ---
 
-## 2. Tool Hooks (Tool Permission Hooks)
+## 2. Tool Permission Hooks
 
 ### Architecture overview
 
@@ -156,36 +161,38 @@ type CanUseToolFn = (
 **Decision flow**:
 
 ```
-Tool call
+Tool call arrives
   ↓
-hasPermissionsToUseTool()  ← check rules (allowlist/denylist/ask)
+hasPermissionsToUseTool()  ← evaluate rules (allowlist/denylist/ask)
   ↓
 result.behavior === 'allow'?
-  ├── yes: execute directly
+  ├── yes: execute immediately
   └── no:
-      ├── 'ask': pause, show permission request UI, wait for user
-      └── 'deny': return error tool_result
+      ├── 'ask': pause loop, render permission dialog, wait for user response
+      └── 'deny': return error tool_result, loop continues with next tool
 ```
 
 ### Permission decision sources
 
 ```typescript
 // utils/permissions/permissions.ts
-// Checked in priority order:
+// Evaluated in priority order:
 // 1. Global bypass mode (--dangerously-skip-permissions)
 // 2. Rule engine (allow/deny rules in settings.json)
-// 3. Classifier (auto-mode automatic approval)
+// 3. Classifier (auto-mode automatic approval heuristics)
 // 4. Requires user confirmation (ask)
 ```
+
+The rule engine evaluates rules in order. If a matching allow rule is found, the tool call is permitted without prompting. If a matching deny rule is found, it is blocked. If no rule matches, the decision falls through to the classifier or the interactive confirmation prompt.
 
 ### Permission modes
 
 ```typescript
 type PermissionMode =
   | 'default'           // standard mode: dangerous operations require confirmation
-  | 'acceptEdits'       // auto-accept file edits
+  | 'acceptEdits'       // auto-accept all file edit operations
   | 'bypassPermissions' // skip all permission checks
-  | 'plan'              // plan mode: generate plan before executing
+  | 'plan'              // plan mode: generate plan before executing any tools
 ```
 
 ### Integration with query.ts
@@ -209,6 +216,8 @@ for (const toolCall of toolCalls) {
 }
 ```
 
+`decision.updatedInput` allows the permission layer to modify the tool's input before execution. This is used in scenarios where the user approves a tool call but with adjusted parameters (e.g., approving a bash command with a modified argument).
+
 ---
 
 ## 3. Query Engine
@@ -216,9 +225,9 @@ for (const toolCall of toolCalls) {
 ### Architecture overview
 
 ```
-query.ts                  ← main query loop (production s01)
+query.ts                  ← main agent loop
 query/
-├── config.ts             ← query config (QueryConfig)
+├── config.ts             ← query configuration (QueryConfig)
 ├── deps.ts               ← dependency injection (QueryDeps)
 ├── stopHooks.ts          ← stop hook handling
 ├── tokenBudget.ts        ← token budget tracking
@@ -236,20 +245,22 @@ services/
 ```typescript
 // query/config.ts
 type QueryConfig = {
-  // Snapshot once to avoid repeated reads inside the loop
-  // feature() flags intentionally excluded (runtime-mutable)
+  // Snapshot once at query start to avoid repeated reads inside the loop
+  // feature() flags are intentionally excluded (they are runtime-mutable)
   isInteractiveSession: boolean
   isNonInteractiveSession: boolean
-  // ... other immutable config
+  // ... other immutable configuration
 }
 ```
+
+Snapshotting config at the start of each query ensures consistent behavior within a single query, even if the underlying configuration changes while the loop is running.
 
 ### QueryDeps -- dependency injection
 
 ```typescript
 // query/deps.ts
 type QueryDeps = {
-  uuid: () => string          // UUID generation (mockable)
+  uuid: () => string          // UUID generation (injectable for testing)
 }
 
 export function productionDeps(): QueryDeps {
@@ -257,7 +268,9 @@ export function productionDeps(): QueryDeps {
 }
 ```
 
-### Complete query flow
+Injecting dependencies like UUID generation makes the query loop fully unit-testable: tests can inject a deterministic UUID generator to produce reproducible tool use IDs.
+
+### Complete query execution flow
 
 ```
 query(params)
@@ -280,24 +293,26 @@ query(params)
        │   │   ├── maxTurns reached → return Terminal
        │   │   └── token budget exhausted → return Terminal
        │   ├── Execute tools (runTools / StreamingToolExecutor)
-       │   │   ├── canUseTool() permission check
-       │   │   └── tool.call() concurrent execution
+       │   │   ├── canUseTool() permission check per tool
+       │   │   └── tool.call() with concurrent execution
        │   ├── Check if compaction needed (autoCompact)
        │   └── Update state.messages
        └── return Terminal
 ```
 
+Skill and memory prefetch steps run before the API call to warm caches asynchronously. By the time the model's response arrives and a skill or memory lookup is needed, the prefetch may already be complete.
+
 ---
 
 ## 4. UI Components (Ink + React)
 
-### Tech stack
+### Technology stack
 
-Claude Code uses **Ink** to render React components in the terminal:
+Claude Code renders its terminal UI using **Ink**, a library that renders React component trees to terminal ANSI output:
 
 ```
 Ink = React + terminal rendering
-     (like React Native, but renders to terminal ANSI output)
+     (analogous to React Native, but targeting terminal emulators)
 ```
 
 ### Component architecture
@@ -317,10 +332,10 @@ screens/
 
 ### Tool UI rendering
 
-Each tool implements `renderToolUseMessage()`:
+Each tool implements `renderToolUseMessage()` and `renderToolResultMessage()`:
 
 ```typescript
-// tools/BashTool/UI.tsx (example)
+// tools/BashTool/UI.tsx
 export function renderToolUseMessage(input: BashInput) {
   return (
     <Box>
@@ -338,10 +353,12 @@ export function renderToolResultMessage(output: string) {
 }
 ```
 
-### PermissionRequest -- permission request UI
+This design means each tool controls its own visual representation. The REPL does not need to know anything about a tool's input or output format — it calls the render function and lets Ink handle layout.
+
+### PermissionRequest -- permission confirmation UI
 
 ```
-// When a tool needs user confirmation:
+// When a tool requires user confirmation:
 //
 // ┌─────────────────────────────────┐
 // │ Allow bash command?             │
@@ -351,6 +368,8 @@ export function renderToolResultMessage(output: string) {
 // │ [y] Yes  [n] No  [a] Always     │
 // └─────────────────────────────────┘
 ```
+
+The `[a] Always` option adds an allow rule to the session's permission context so that subsequent identical operations are permitted without further prompting.
 
 ---
 
@@ -367,12 +386,12 @@ type Command = {
 }
 ```
 
-### Built-in commands (commands/ directory)
+### Built-in commands
 
 ```
 commands/
 ├── clear/          /clear   -- clear conversation history
-├── compact/        /compact -- manually compact context
+├── compact/        /compact -- manually trigger context compaction
 ├── commit.ts       /commit  -- Git commit
 ├── config/         /config  -- configuration management
 ├── help/           /help    -- help
@@ -400,15 +419,17 @@ command.handler(args, context)
 (built-in commands execute directly; skill commands execute via SkillTool)
 ```
 
+Slash commands bypass the agent loop entirely — they execute synchronously against the current context rather than being interpreted by the LLM. This is why `/clear` can immediately clear the conversation: it writes directly to `AppState` via `context.setAppState`.
+
 ---
 
 ## 6. Feature Flag System
 
-### `feature()` function
+### Build-time feature flags (`feature()`)
 
 ```typescript
 // Compile-time feature flags provided by bun:bundle
-// Decides at build time whether to include code (dead code elimination)
+// Resolved at build time — unused branches are dead-code eliminated
 
 feature('PROACTIVE')           // proactive mode (heartbeat)
 feature('KAIROS')              // assistant mode
@@ -419,16 +440,20 @@ feature('CONTEXT_COLLAPSE')    // context collapse
 feature('REACTIVE_COMPACT')    // reactive compaction
 ```
 
+Because these are evaluated at build time by the bundler, disabled features produce no runtime overhead — the code is stripped from the bundle entirely.
+
 ### GrowthBook runtime feature flags
 
 ```typescript
 // services/analytics/growthbook.ts
-// Runtime A/B testing and feature flags
+// Runtime A/B testing and gradual rollout
 
 getFeatureValue_CACHED_MAY_BE_STALE('tengu_auto_background_agents', false)
-// Note: _CACHED_MAY_BE_STALE means the value may be stale
-// Don't use in scenarios requiring real-time values
+// The _CACHED_MAY_BE_STALE suffix signals: this value is fetched asynchronously
+// and may be stale. Do not use it where real-time accuracy is required.
 ```
+
+Runtime flags are fetched from GrowthBook and cached locally. The naming convention (`_CACHED_MAY_BE_STALE`) is a deliberate signal in the codebase to remind callers that the value is not guaranteed to be current.
 
 ---
 
@@ -448,12 +473,14 @@ AppState changes
 React re-renders UI
 ```
 
+Data flows in one direction. Tools do not call into the UI; they update `AppState`. The UI observes `AppState` and re-renders. This makes the system predictable: given an `AppState` snapshot, the UI is fully determined.
+
 ### Separation of concerns
 
 ```
-query.ts       ← agent logic (pure function, testable)
-AppState       ← UI state (React-managed)
-Task system    ← runtime tasks (lifecycle management)
+query.ts       ← agent logic (pure function, independently testable)
+AppState       ← UI state (React-managed, reactive)
+Task system    ← runtime task lifecycle management
 Tools          ← capabilities (permissions + execution + rendering)
 Commands       ← user interaction (/slash commands)
 ```
@@ -461,18 +488,20 @@ Commands       ← user interaction (/slash commands)
 ### Why async generator?
 
 ```typescript
-// query.ts returns AsyncGenerator instead of Promise
-// Reason: supports streaming rendering
+// query.ts returns AsyncGenerator<StreamEvent> instead of Promise<Result>
+// This enables streaming rendering of partial output
 
 // With Promise:
-const result = await query(params)  // wait for everything before rendering
-// User sees: long blank → sudden full content
+const result = await query(params)  // block until everything completes
+// User experience: blank screen, then sudden full output
 
 // With AsyncGenerator:
 for await (const event of query(params)) {
-  render(event)  // render immediately on each token/tool call
+  render(event)  // render each token / tool call result as it arrives
 }
-// User sees: real-time streaming output
+// User experience: real-time streaming output
 ```
 
-This is the core of harness engineering: **agent logic stays the same, harness determines user experience.**
+The choice to make `query` a streaming generator is a UI/UX decision, not an agent logic decision. The agent loop's reasoning behavior is identical either way. The generator interface allows the harness layer to stream output to the terminal incrementally without changing the loop implementation.
+
+**Core design principle**: Agent logic stays minimal and pure. The harness — permissions, state management, UI rendering, compaction, team coordination — handles everything else. This separation is what makes Claude Code's individual components testable, replaceable, and extensible independently.
