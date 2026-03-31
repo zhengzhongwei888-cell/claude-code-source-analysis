@@ -2,31 +2,29 @@
 
 # Claude Code 源码拆解
 
-> **将 Claude Code 生产源码与 [learn-claude-code](https://github.com/shareAI-lab/learn-claude-code) 教学课程一一对照，逐层拆解每个 harness 机制的真实实现。**
+> **逐层拆解 Claude Code 生产源码中每个 harness 机制的真实实现。**
 
 ---
 
 ## 这是什么
 
-[learn-claude-code](https://github.com/shareAI-lab/learn-claude-code) 用 Python 从零实现了 Claude Code 的 12 个核心 harness 机制（s01-s12），是学习 agent harness 工程的最佳教材。
-
-本项目做的事情是：**找到这 12 个机制在 Claude Code 真实 TypeScript 源码中的对应实现**，对比教学版和生产版的异同，帮你建立从"原理"到"工程"的完整认知。
+本项目对 Claude Code 的 TypeScript 源码进行系统性拆解，将 12 个核心 harness 机制（Agent Loop、Tool Dispatch、TodoWrite、Subagents、Skills、Context Compact、Task System、Background Tasks、Agent Teams、Team Protocols、Autonomous Agents、Worktree Isolation）一一找到对应的生产实现，分析其设计原理与工程细节。
 
 ```
-learn-claude-code (教学)          本项目 (生产对照)
-========================          ===================
-s01: 30 行 Python agent loop  →   query.ts:241 queryLoop()
-s02: dict dispatch map        →   tools.ts assembleToolPool()
-s03: TodoManager class        →   tools/TodoWriteTool/TodoWriteTool.ts
-s04: 新 messages[] 子 agent   →   tools/AgentTool/runAgent.ts
-s05: tool_result 注入 skill   →   tools/SkillTool/SkillTool.ts
-s06: 三层压缩策略              →   services/compact/
-s07: tasks.json 持久化        →   Task.ts + AppState.tasks
-s08: daemon thread + queue    →   tasks/LocalShellTask/
-s09: JSONL 邮箱文件           →   utils/teammateMailbox.ts
-s10: request-response FSM     →   tools/SendMessageTool/
-s11: idle cycle + auto-claim  →   tasks/InProcessTeammateTask/
-s12: git worktree 隔离        →   utils/worktree.ts
+机制                              Claude Code 生产实现
+================================  ===========================
+s01: Agent Loop                →  query.ts:241 queryLoop()
+s02: Tool Dispatch             →  tools.ts assembleToolPool()
+s03: TodoWrite                 →  tools/TodoWriteTool/TodoWriteTool.ts
+s04: Subagents                 →  tools/AgentTool/runAgent.ts
+s05: Skill Loading             →  tools/SkillTool/SkillTool.ts
+s06: Context Compact           →  services/compact/
+s07: Task System               →  Task.ts + AppState.tasks
+s08: Background Tasks          →  tasks/LocalShellTask/
+s09: Agent Teams               →  utils/teammateMailbox.ts
+s10: Team Protocols            →  tools/SendMessageTool/
+s11: Autonomous Agents         →  tasks/InProcessTeammateTask/
+s12: Worktree Isolation        →  utils/worktree.ts
 ```
 
 ---
@@ -34,7 +32,7 @@ s12: git worktree 隔离        →   utils/worktree.ts
 ## 核心洞见
 
 ```
-教学版 agent_loop() (30 行 Python)
+agent_loop() 核心模式 (30 行伪代码)
   ≡
 生产版 queryLoop() (TypeScript, 带流式/压缩/权限/UI)
 
@@ -44,15 +42,15 @@ s12: git worktree 隔离        →   utils/worktree.ts
 生产版的所有复杂性都在 harness 层，不在循环本身。
 ```
 
-**这正是 learn-claude-code 的核心论点：模型是 agent，代码是 harness。**
+**模型是 agent，代码是 harness。**
 
 ---
 
 ## 文档目录
 
-| 文件 | 内容 | 对应课程 |
+| 文件 | 内容 | 对应机制 |
 |------|------|---------|
-| [00-overview.md](./docs/zh/00-overview.md) | 12 课程全览对照表 | s01-s12 |
+| [00-overview.md](./docs/zh/00-overview.md) | 12 个机制全览对照表 | s01-s12 |
 | [01-agent-loop-tools.md](./docs/zh/01-agent-loop-tools.md) | Agent Loop + Tool Dispatch 深度拆解 | s01, s02 |
 | [02-planning-knowledge.md](./docs/zh/02-planning-knowledge.md) | TodoWrite + 子 Agent + Skill + 上下文压缩 | s03-s06 |
 | [03-persistence-teams.md](./docs/zh/03-persistence-teams.md) | 任务系统 + 后台任务 + 团队协作 + Worktree | s07-s12 |
@@ -62,15 +60,7 @@ s12: git worktree 隔离        →   utils/worktree.ts
 
 ---
 
-## 阅读建议
-
-**推荐顺序**:
-
-1. 先跑 [learn-claude-code](https://github.com/shareAI-lab/learn-claude-code) 的 Python 示例，理解每个课程的核心机制
-2. 再读本项目对应文档，找到生产版实现，理解工程化扩展
-3. 对比差异表，理解"为什么生产版要这样做"
-
-**关键文件速查**:
+## 关键文件速查
 
 ```
 query.ts                      ← s01/s02: agent 主循环 (queryLoop)
@@ -94,7 +84,7 @@ hooks/useCanUseTool.tsx       ← 权限钩子
 
 ## 教学 → 生产的演进规律
 
-| 维度 | 教学版 | 生产版 |
+| 维度 | 最小实现 | 生产版 |
 |------|--------|--------|
 | 语言 | Python | TypeScript (Bun) |
 | 响应模式 | 同步 | 流式 `AsyncGenerator` |
@@ -106,14 +96,6 @@ hooks/useCanUseTool.tsx       ← 权限钩子
 
 ---
 
-## 相关项目
-
-- **[learn-claude-code](https://github.com/shareAI-lab/learn-claude-code)** — 本项目的教学基础，12 个递进式 Python 实现
-- **[Kode-cli](https://github.com/shareAI-lab/Kode-cli)** — 基于相同原理的开源 Coding Agent CLI
-
----
-
 ## License
 
 MIT
-# claude-code-source-analysis
