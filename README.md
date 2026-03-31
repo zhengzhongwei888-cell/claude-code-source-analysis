@@ -116,3 +116,4 @@ hooks/useCanUseTool.tsx       ← 权限钩子
 ## License
 
 MIT
+# claude-code-source-analysis
